@@ -489,7 +489,7 @@ impl SettingsApp {
         ui.label("置換ルールより先に、上の設定から順に適用します。行頭・行末の空白は無視します。");
         ui.separator();
 
-        let text_width = (ui.available_width() - 500.0).max(300.0);
+        let text_width = ((ui.available_width() - 500.0) / 2.0).max(150.0);
         let rules = &mut self.draft.format.duplicate_lines;
         let mut action = None;
         let count = rules.len();
@@ -543,8 +543,8 @@ impl SettingsApp {
         ui.label(r"改行は \n、タブは \t、\ 自体は \\ と入力します。正規表現では置換後に $1 などが使えます。");
         ui.separator();
 
-        // The two text columns share the width left by the fixed columns.
-        let field_width = ((ui.available_width() - 330.0) / 2.0).max(240.0);
+        // The two text columns share half of the width left by the fixed columns.
+        let field_width = ((ui.available_width() - 330.0) / 4.0).max(120.0);
         let mut action = None;
         let count = self.rows.len();
         egui::Grid::new("rules")
@@ -753,14 +753,14 @@ mod tests {
     fn rule_text_fields_are_wide() {
         let widths = field_widths(Tab::Rules);
         assert!(!widths.is_empty());
-        assert!(widths.iter().all(|&w| w >= 200.0), "{widths:?}");
+        assert!(widths.iter().all(|&w| w >= 120.0), "{widths:?}");
     }
 
     #[test]
     fn duplicate_line_text_fields_are_wide() {
         let widths = field_widths(Tab::DuplicateLines);
         assert!(!widths.is_empty());
-        assert!(widths.iter().all(|&w| w >= 200.0), "{widths:?}");
+        assert!(widths.iter().all(|&w| w >= 120.0), "{widths:?}");
     }
 
     fn app() -> SettingsApp {
