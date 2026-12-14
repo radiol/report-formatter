@@ -12,6 +12,8 @@ pub trait Keyboard {
     fn select_all(&mut self) -> bool;
     fn copy(&mut self) -> bool;
     fn paste(&mut self) -> bool;
+    /// Move the caret to the start of the text (Ctrl+Home).
+    fn move_to_start(&mut self) -> bool;
 }
 
 pub trait Clipboard {
@@ -101,16 +103,24 @@ fn copy_format_paste(
 
     let original = wait_for_text(clip, timing.copy_timeout).ok_or(ActionError::NothingCopied)?;
     let formatted = formatter.format(&original);
-    if formatted == original {
-        return Ok(Outcome::Unchanged);
-    }
+    let outcome = if formatted == original {
+        Outcome::Unchanged
+    } else {
+        clip.set_text(&formatted).map_err(ActionError::Clipboard)?;
+        thread::sleep(timing.key_delay);
+        if !keys.paste() {
+            return Err(ActionError::SendInput);
+        }
+        Outcome::Pasted
+    };
 
-    clip.set_text(&formatted).map_err(ActionError::Clipboard)?;
+    // Leave the caret at the start instead of a full selection. The text is
+    // already in place, so a failure here only gets a warning.
     thread::sleep(timing.key_delay);
-    if !keys.paste() {
-        return Err(ActionError::SendInput);
+    if !keys.move_to_start() {
+        log::warn!("カーソルを先頭に移動できませんでした");
     }
-    Ok(Outcome::Pasted)
+    Ok(outcome)
 }
 
 fn wait_for_text(clip: &mut impl Clipboard, timeout: Duration) -> Option<String> {
@@ -142,6 +152,9 @@ mod tests {
         log: Vec<&'static str>,
         copy_works: bool,
         modifiers_held: bool,
+        move_fails: bool,
+        /// Caret position after the last key operation, `Some(0)` means the start.
+        caret: Option<usize>,
     }
 
     struct FakeKeys(Rc<RefCell<Desktop>>);
@@ -171,7 +184,18 @@ mod tests {
             if d.selected {
                 d.field = d.clipboard.clone().unwrap_or_default();
                 d.selected = false;
+                d.caret = Some(d.field.chars().count());
             }
+            true
+        }
+        fn move_to_start(&mut self) -> bool {
+            let mut d = self.0.borrow_mut();
+            d.log.push("move_to_start");
+            if d.move_fails {
+                return false;
+            }
+            d.selected = false;
+            d.caret = Some(0);
             true
         }
     }
@@ -221,7 +245,9 @@ mod tests {
         assert_eq!(out, Outcome::Pasted);
         let d = d.borrow();
         assert_eq!(d.field, "頸部CT");
-        assert_eq!(d.log, ["select_all", "copy", "paste"]);
+        assert_eq!(d.log, ["select_all", "copy", "paste", "move_to_start"]);
+        assert!(!d.selected);
+        assert_eq!(d.caret, Some(0));
         assert_eq!(d.clipboard.as_deref(), Some("頸部CT"));
     }
 
@@ -238,7 +264,24 @@ mod tests {
         let (d, mut k, mut c) = setup("頸部CT", None);
         let out = run(&mut k, &mut c, &formatter(), TIMING, false).unwrap();
         assert_eq!(out, Outcome::Unchanged);
-        assert_eq!(d.borrow().log, ["select_all", "copy"]);
+        let d = d.borrow();
+        assert_eq!(d.log, ["select_all", "copy", "move_to_start"]);
+        assert!(!d.selected);
+        assert_eq!(d.caret, Some(0));
+    }
+
+    #[test]
+    fn failed_move_keeps_outcome() {
+        let (d, mut k, mut c) = setup("頚部", None);
+        d.borrow_mut().move_fails = true;
+        let out = run(&mut k, &mut c, &formatter(), TIMING, false).unwrap();
+        assert_eq!(out, Outcome::Pasted);
+        assert_eq!(d.borrow().field, "頸部");
+
+        let (d, mut k, mut c) = setup("頸部", None);
+        d.borrow_mut().move_fails = true;
+        let out = run(&mut k, &mut c, &formatter(), TIMING, false).unwrap();
+        assert_eq!(out, Outcome::Unchanged);
     }
 
     #[test]
@@ -250,6 +293,7 @@ mod tests {
         let d = d.borrow();
         assert_eq!(d.field, "頚部");
         assert!(!d.log.contains(&"paste"));
+        assert!(!d.log.contains(&"move_to_start"));
         // The previous clipboard is put back even on failure.
         assert_eq!(d.clipboard.as_deref(), Some("頚 stale"));
     }

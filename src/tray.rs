@@ -285,6 +285,9 @@ impl action::Keyboard for WinKeyboard {
     fn paste(&mut self) -> bool {
         win::send_ctrl(win::VK_V)
     }
+    fn move_to_start(&mut self) -> bool {
+        win::send_ctrl(win::VK_HOME)
+    }
 }
 
 struct WinClipboard(arboard::Clipboard);
