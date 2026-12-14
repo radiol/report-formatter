@@ -498,10 +498,6 @@ impl SettingsApp {
         );
         ui.horizontal(|ui| {
             ui.add_space(24.0);
-            ui.weak("例: 「2026/12/12 CTと比較しました。/ 空行 / 胸部CT」→「胸部CT / 2026/12/12 CTと比較しました。」");
-        });
-        ui.horizontal(|ui| {
-            ui.add_space(24.0);
             ui.label("比較日の行と見なす文言 (1行目に含むとき):");
             ui.add_enabled_ui(f.swap_heading, |ui| {
                 text_field(ui, &mut f.swap_heading_text, 200.0);
