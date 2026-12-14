@@ -262,6 +262,13 @@ impl Default for FormatSettings {
             duplicate_lines: vec![
                 DuplicateLineRule::new("前回", MatchPosition::Start, 3),
                 DuplicateLineRule::new("と比較しました。", MatchPosition::End, 3),
+                // A date anywhere, e.g. a hand-written "前回CT:2026/10/10".
+                // Off by default because it may also match a date in findings.
+                DuplicateLineRule {
+                    enabled: false,
+                    regex: true,
+                    ..DuplicateLineRule::new(r"\d{4}/\d{1,2}/\d{1,2}", MatchPosition::Contains, 3)
+                },
             ],
             halfwidth: true,
             halfwidth_exclusions: "　！？〜～".to_string(),
@@ -732,6 +739,23 @@ mod tests {
     }
 
     const DATE: &str = r"\d{4}/\d{1,2}/\d{1,2}";
+
+    #[test]
+    fn default_includes_disabled_date_regex_as_third_rule() {
+        let rules = FormatSettings::default().duplicate_lines;
+        assert_eq!(rules.len(), 3);
+        let date = &rules[2];
+        assert!(date.regex && !date.enabled);
+        assert_eq!(date.text, DATE);
+        assert_eq!(date.position, MatchPosition::Contains);
+        assert_eq!(date.lines, 3);
+        let mut on = date.clone();
+        on.enabled = true;
+        assert_eq!(
+            on.apply("2026/12/12 CTと比較しました。\n前回CT:2026/10/10"),
+            "2026/12/12 CTと比較しました。"
+        );
+    }
 
     #[test]
     fn regex_rule_removes_manual_comparison_line() {
