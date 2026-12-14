@@ -271,14 +271,37 @@ mod tests {
     }
 
     #[test]
-    fn every_named_key_parses_as_hotkey() {
+    fn every_captured_hotkey_parses() {
         use global_hotkey::hotkey::HotKey;
         let mut named = 0;
         for key in Key::ALL.iter().copied() {
-            if let Some(name) = key_name(key) {
-                named += 1;
-                for text in [format!("Ctrl+{name}"), format!("Ctrl+Shift+Alt+{name}")] {
-                    assert!(text.parse::<HotKey>().is_ok(), "{text}");
+            if key_name(key).is_none() {
+                continue;
+            }
+            named += 1;
+            for bits in 0..8u8 {
+                let modifiers = Modifiers {
+                    ctrl: bits & 1 != 0,
+                    shift: bits & 2 != 0,
+                    alt: bits & 4 != 0,
+                    ..Modifiers::NONE
+                };
+                let result = capture(modifiers, key, None);
+                match &result {
+                    Capture::Done(s) => {
+                        assert!(s.parse::<HotKey>().is_ok(), "{s}");
+                    }
+                    other => {
+                        // Only a bare non-function key may be refused.
+                        assert_eq!(bits, 0, "{key:?}: {other:?}");
+                        assert_eq!(*other, Capture::NeedsModifier, "{key:?}");
+                    }
+                }
+                if bits == 0 {
+                    let is_function = format!("{key:?}")
+                        .strip_prefix('F')
+                        .is_some_and(|n| n.parse::<u8>().is_ok());
+                    assert_eq!(matches!(result, Capture::Done(_)), is_function, "{key:?}");
                 }
             }
         }

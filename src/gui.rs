@@ -396,9 +396,10 @@ impl SettingsApp {
             return;
         }
         events.retain(|e| {
+            // Releases stay so that egui's own key state is cleared too.
             !matches!(
                 e,
-                egui::Event::Key { .. }
+                egui::Event::Key { pressed: true, .. }
                     | egui::Event::Text(_)
                     | egui::Event::Copy
                     | egui::Event::Cut
@@ -422,11 +423,9 @@ impl SettingsApp {
                 Capture::Wait => {}
                 Capture::Unsupported => {
                     self.capture_hint = Some("このキーは使えません");
-                    return;
                 }
                 Capture::NeedsModifier => {
                     self.capture_hint = Some("Ctrl / Shift / Alt と組み合わせてください");
-                    return;
                 }
             }
         }
@@ -999,6 +998,44 @@ mod tests {
             vec![key(egui::Key::J, egui::Modifiers::CTRL)],
         );
         assert_eq!(app.draft.hotkey, "Ctrl+J");
+    }
+
+    #[test]
+    fn release_during_capture_reaches_egui() {
+        let mut app = app();
+        app.open_tab(Tab::General);
+        let ctx = egui::Context::default();
+        frame_in(
+            &ctx,
+            &mut app,
+            vec![key(egui::Key::J, egui::Modifiers::NONE)],
+        );
+        assert!(ctx.input(|i| i.key_down(egui::Key::J)));
+        app.capturing = true;
+        let release = egui::Event::Key {
+            key: egui::Key::J,
+            physical_key: Some(egui::Key::J),
+            pressed: false,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame_in(&ctx, &mut app, vec![release]);
+        app.capturing = false;
+        frame_in(&ctx, &mut app, vec![]);
+        assert!(!ctx.input(|i| i.key_down(egui::Key::J)));
+    }
+
+    #[test]
+    fn escape_after_rejected_key_in_same_frame_cancels() {
+        let mut app = capturing_app();
+        frame_with(
+            &mut app,
+            vec![
+                key(egui::Key::A, egui::Modifiers::NONE),
+                key(egui::Key::Escape, egui::Modifiers::NONE),
+            ],
+        );
+        assert!(!app.capturing);
     }
 
     #[test]
