@@ -177,6 +177,20 @@ fn row_buttons(ui: &mut egui::Ui, i: usize, count: usize, action: &mut Option<Ro
     });
 }
 
+/// Single line text field of the given width.
+///
+/// `desired_width` alone is not enough inside a `Grid`: a text edit shrinks
+/// to the available width, and a grid column starts at its minimum width
+/// (about 2 full-width characters) and then keeps that width. Allocating
+/// the size explicitly makes the column as wide as requested.
+fn text_field(ui: &mut egui::Ui, text: &mut String, width: f32) -> egui::Response {
+    let height = ui.spacing().interact_size.y;
+    let response = ui.add_sized([width, height], egui::TextEdit::singleline(text));
+    #[cfg(test)]
+    tests::FIELD_WIDTHS.with(|w| w.borrow_mut().push(response.rect.width()));
+    response
+}
+
 /// Human readable name of an excluded character.
 fn char_label(c: char) -> String {
     match c {
@@ -475,7 +489,7 @@ impl SettingsApp {
         ui.label("置換ルールより先に、上の設定から順に適用します。行頭・行末の空白は無視します。");
         ui.separator();
 
-        let text_width = (ui.available_width() - 500.0).max(300.0);
+        let text_width = ((ui.available_width() - 500.0) / 2.0).max(150.0);
         let rules = &mut self.draft.format.duplicate_lines;
         let mut action = None;
         let count = rules.len();
@@ -495,7 +509,7 @@ impl SettingsApp {
                 for (i, rule) in rules.iter_mut().enumerate() {
                     ui.label(format!("{}", i + 1));
                     ui.checkbox(&mut rule.enabled, "");
-                    ui.add(egui::TextEdit::singleline(&mut rule.text).desired_width(text_width));
+                    text_field(ui, &mut rule.text, text_width);
                     egui::ComboBox::from_id_salt(("position", i))
                         .selected_text(rule.position.label())
                         .show_ui(ui, |ui| {
@@ -529,8 +543,8 @@ impl SettingsApp {
         ui.label(r"改行は \n、タブは \t、\ 自体は \\ と入力します。正規表現では置換後に $1 などが使えます。");
         ui.separator();
 
-        // The two text columns share the width left by the fixed columns.
-        let field_width = ((ui.available_width() - 330.0) / 2.0).max(240.0);
+        // The two text columns share half of the width left by the fixed columns.
+        let field_width = ((ui.available_width() - 330.0) / 4.0).max(120.0);
         let mut action = None;
         let count = self.rows.len();
         egui::Grid::new("rules")
@@ -550,8 +564,8 @@ impl SettingsApp {
                     ui.label(format!("{}", i + 1));
                     ui.checkbox(&mut row.enabled, "");
                     ui.checkbox(&mut row.regex, "");
-                    ui.add(egui::TextEdit::singleline(&mut row.from).desired_width(field_width));
-                    ui.add(egui::TextEdit::singleline(&mut row.to).desired_width(field_width));
+                    text_field(ui, &mut row.from, field_width);
+                    text_field(ui, &mut row.to, field_width);
                     row_buttons(ui, i, count, &mut action);
                     ui.end_row();
                 }
@@ -706,13 +720,47 @@ impl SettingsApp {
 mod tests {
     use super::*;
 
-    /// Render a few frames without a window to catch panics in the layout code.
-    fn render(app: &mut SettingsApp) {
+    // Widths of the text fields drawn by `text_field` in this thread.
+    thread_local! {
+        pub static FIELD_WIDTHS: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// Render a few frames without a window, at the default window size.
+    /// Catches panics in the layout code. Returns the widths of the text
+    /// fields in the last frame.
+    fn render(app: &mut SettingsApp) -> Vec<f32> {
         let ctx = egui::Context::default();
+        let size = egui::vec2(1180.0, 840.0);
         for _ in 0..3 {
-            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| app.draw(ui));
+            FIELD_WIDTHS.with(|w| w.borrow_mut().clear());
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| app.draw(ui));
             output.textures_delta.clear();
         }
+        FIELD_WIDTHS.with(|w| w.borrow().clone())
+    }
+
+    fn field_widths(tab: Tab) -> Vec<f32> {
+        let mut app = app();
+        app.open_tab(tab);
+        render(&mut app)
+    }
+
+    #[test]
+    fn rule_text_fields_are_wide() {
+        let widths = field_widths(Tab::Rules);
+        assert!(!widths.is_empty());
+        assert!(widths.iter().all(|&w| w >= 120.0), "{widths:?}");
+    }
+
+    #[test]
+    fn duplicate_line_text_fields_are_wide() {
+        let widths = field_widths(Tab::DuplicateLines);
+        assert!(!widths.is_empty());
+        assert!(widths.iter().all(|&w| w >= 120.0), "{widths:?}");
     }
 
     fn app() -> SettingsApp {
