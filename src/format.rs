@@ -143,10 +143,17 @@ impl DuplicateLineRule {
                 number,
                 source: Box::new(e),
             };
-            if Regex::new(&self.text).map_err(invalid)?.is_match("") {
+            let raw = Regex::new(&self.text).map_err(invalid)?;
+            if raw.is_match("") {
                 return Err(FormatError::DuplicateRegexMatchesEmpty { number });
             }
-            LineMatcher::Regex(Regex::new(&self.position.anchor(&self.text)).map_err(invalid)?)
+            let anchored = match self.position {
+                MatchPosition::Contains => raw,
+                // A trailing (?x) comment would swallow the closing paren of
+                // the anchor group; such patterns are rejected here.
+                _ => Regex::new(&self.position.anchor(&self.text)).map_err(invalid)?,
+            };
+            LineMatcher::Regex(anchored)
         } else {
             LineMatcher::Literal(self.text.clone(), self.position)
         };
