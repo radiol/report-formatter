@@ -127,7 +127,8 @@ fn migrate_legacy(table: &toml::Table) -> Result<Config> {
         .and_then(|app| app.get("remove_duplicate_previous_lines"))
         .and_then(toml::Value::as_bool)
         .unwrap_or(false);
-    for rule in &mut format.duplicate_lines {
+    // The old app only knew the literal rules.
+    for rule in format.duplicate_lines.iter_mut().filter(|r| !r.regex) {
         rule.enabled = dedup;
     }
 
@@ -268,7 +269,8 @@ exclusions = ["　", "！", "？"]
         assert!(parsed.migrated);
         let f = &parsed.config.format;
         assert!(!f.duplicate_lines.is_empty());
-        assert!(f.duplicate_lines.iter().all(|r| r.enabled));
+        // The old app only had the literal rules; the date regex stays off.
+        assert!(f.duplicate_lines.iter().all(|r| r.enabled != r.regex));
         assert!(f.halfwidth);
         assert_eq!(f.halfwidth_exclusions, "　！？");
         let froms: Vec<&str> = f.rules.iter().map(|r| r.from.as_str()).collect();

@@ -619,17 +619,18 @@ impl SettingsApp {
         ui.label("置換ルールより先に、上の設定から順に適用します。行頭・行末の空白は無視します。");
         ui.separator();
 
-        let text_width = ((ui.available_width() - 500.0) / 2.0).max(150.0);
+        let text_width = ((ui.available_width() - 560.0) / 2.0).max(150.0);
         let rules = &mut self.draft.format.duplicate_lines;
         let mut action = None;
         let count = rules.len();
         egui::Grid::new("duplicate_lines")
-            .num_columns(6)
+            .num_columns(7)
             .striped(true)
             .spacing([8.0, 4.0])
             .show(ui, |ui| {
                 ui.label("No.");
                 ui.label("有効");
+                ui.label("正規表現");
                 ui.label("文言");
                 ui.label("条件");
                 ui.label("先頭から");
@@ -639,6 +640,7 @@ impl SettingsApp {
                 for (i, rule) in rules.iter_mut().enumerate() {
                     ui.label(format!("{}", i + 1));
                     ui.checkbox(&mut rule.enabled, "");
+                    ui.checkbox(&mut rule.regex, "");
                     text_field(ui, &mut rule.text, text_width);
                     egui::ComboBox::from_id_salt(("position", i))
                         .selected_text(rule.position.label())
@@ -666,6 +668,7 @@ impl SettingsApp {
             rules.push(DuplicateLineRule::default());
         }
         ui.label("行数を 0 にすると、すべての行を対象にします。");
+        ui.label(r"正規表現の例: \d{4}/\d{1,2}/\d{1,2} を「を含む」にすると、日付を含む行が対象になります。");
     }
 
     fn rules_tab(&mut self, ui: &mut egui::Ui) {
@@ -1221,6 +1224,18 @@ mod tests {
         app.confirm_close = true;
         render(&mut app);
         assert!(SettingsApp::validate(&app.built()).is_err());
+    }
+
+    #[test]
+    fn invalid_duplicate_regex_is_reported() {
+        let mut app = app();
+        let rule = &mut app.draft.format.duplicate_lines[0];
+        rule.regex = true;
+        rule.text = "(".to_string();
+        app.open_tab(Tab::DuplicateLines);
+        render(&mut app);
+        let err = SettingsApp::validate(&app.built()).err().unwrap();
+        assert!(err.contains("重複行の削除1"), "{err}");
     }
 
     #[test]

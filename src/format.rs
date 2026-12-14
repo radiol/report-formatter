@@ -85,13 +85,12 @@ impl MatchPosition {
         }
     }
 
-    fn matches(self, line: &str, text: &str) -> bool {
-        // Surrounding spaces are ignored, e.g. "前回..." indented by a space.
-        let line = line.trim();
+    /// Anchor a regex pattern so that it matches like this position.
+    fn anchor(self, pattern: &str) -> String {
         match self {
-            Self::Start => line.starts_with(text),
-            Self::End => line.ends_with(text),
-            Self::Contains => line.contains(text),
+            Self::Start => format!("^(?:{pattern})"),
+            Self::End => format!("(?:{pattern})$"),
+            Self::Contains => pattern.to_string(),
         }
     }
 }
@@ -106,15 +105,21 @@ pub struct DuplicateLineRule {
     /// Number of lines from the top to inspect. 0 means every line.
     pub lines: usize,
     pub enabled: bool,
+    /// Treat `text` as a regular expression.
+    pub regex: bool,
 }
+
+/// Lines from the top inspected by the default duplicate line rules.
+const DEFAULT_DUPLICATE_LINES: usize = 4;
 
 impl Default for DuplicateLineRule {
     fn default() -> Self {
         Self {
             text: String::new(),
             position: MatchPosition::Start,
-            lines: 3,
+            lines: DEFAULT_DUPLICATE_LINES,
             enabled: true,
+            regex: false,
         }
     }
 }
@@ -126,14 +131,77 @@ impl DuplicateLineRule {
             position,
             lines,
             enabled: true,
+            regex: false,
         }
     }
 
-    /// Apply the rule. A trailing newline is kept.
-    pub fn apply(&self, text: &str) -> String {
+    /// Compile the rule. `number` is its 1-based position, used in errors.
+    /// Returns `None` for a disabled rule or an empty text.
+    fn compile(&self, number: usize) -> Result<Option<CompiledDuplicateRule>, FormatError> {
         if !self.enabled || self.text.is_empty() {
-            return text.to_string();
+            return Ok(None);
         }
+        let matcher = if self.regex {
+            let invalid = |e| FormatError::InvalidDuplicateRegex {
+                number,
+                source: Box::new(e),
+            };
+            let raw = Regex::new(&self.text).map_err(invalid)?;
+            if raw.is_match("") {
+                return Err(FormatError::DuplicateRegexMatchesEmpty { number });
+            }
+            let anchored = match self.position {
+                MatchPosition::Contains => raw,
+                // A trailing (?x) comment would swallow the closing paren of
+                // the anchor group; such patterns are rejected here.
+                _ => Regex::new(&self.position.anchor(&self.text)).map_err(invalid)?,
+            };
+            LineMatcher::Regex(anchored)
+        } else {
+            LineMatcher::Literal(self.text.clone(), self.position)
+        };
+        Ok(Some(CompiledDuplicateRule {
+            matcher,
+            lines: self.lines,
+        }))
+    }
+
+    /// Apply the rule. A trailing newline is kept. A rule that does not
+    /// compile (an invalid regex) leaves the text as is.
+    pub fn apply(&self, text: &str) -> String {
+        match self.compile(0) {
+            Ok(Some(rule)) => rule.apply(text),
+            _ => text.to_string(),
+        }
+    }
+}
+
+enum LineMatcher {
+    Literal(String, MatchPosition),
+    /// Already anchored for its position.
+    Regex(Regex),
+}
+
+impl LineMatcher {
+    fn matches(&self, line: &str) -> bool {
+        // Surrounding spaces are ignored, e.g. "前回..." indented by a space.
+        let line = line.trim();
+        match self {
+            Self::Literal(text, MatchPosition::Start) => line.starts_with(text.as_str()),
+            Self::Literal(text, MatchPosition::End) => line.ends_with(text.as_str()),
+            Self::Literal(text, MatchPosition::Contains) => line.contains(text.as_str()),
+            Self::Regex(re) => re.is_match(line),
+        }
+    }
+}
+
+struct CompiledDuplicateRule {
+    matcher: LineMatcher,
+    lines: usize,
+}
+
+impl CompiledDuplicateRule {
+    fn apply(&self, text: &str) -> String {
         let (body, trailing) = match text.strip_suffix('\n') {
             Some(body) => (body, "\n"),
             None => (text, ""),
@@ -149,7 +217,7 @@ impl DuplicateLineRule {
             .iter()
             .enumerate()
             .filter(|&(i, line)| {
-                if i >= limit || !self.position.matches(line, &self.text) {
+                if i >= limit || !self.matcher.matches(line) {
                     return true;
                 }
                 let keep = !seen;
@@ -195,8 +263,23 @@ impl Default for FormatSettings {
     fn default() -> Self {
         Self {
             duplicate_lines: vec![
-                DuplicateLineRule::new("前回", MatchPosition::Start, 3),
-                DuplicateLineRule::new("と比較しました。", MatchPosition::End, 3),
+                DuplicateLineRule::new("前回", MatchPosition::Start, DEFAULT_DUPLICATE_LINES),
+                DuplicateLineRule::new(
+                    "と比較しました。",
+                    MatchPosition::End,
+                    DEFAULT_DUPLICATE_LINES,
+                ),
+                // A date anywhere, e.g. a hand-written "前回CT:2026/10/10".
+                // Off by default because it may also match a date in findings.
+                DuplicateLineRule {
+                    enabled: false,
+                    regex: true,
+                    ..DuplicateLineRule::new(
+                        r"\d{4}/\d{1,2}/\d{1,2}",
+                        MatchPosition::Contains,
+                        DEFAULT_DUPLICATE_LINES,
+                    )
+                },
             ],
             halfwidth: true,
             halfwidth_exclusions: "　！？〜～".to_string(),
@@ -225,6 +308,14 @@ pub enum FormatError {
     },
     #[error("ルール{number}: 空文字列に一致する正規表現は使えません")]
     RegexMatchesEmpty { number: usize },
+    #[error("重複行の削除{number}: 正規表現が不正です: {source}")]
+    InvalidDuplicateRegex {
+        number: usize,
+        #[source]
+        source: Box<regex::Error>,
+    },
+    #[error("重複行の削除{number}: 空文字列に一致する正規表現は使えません")]
+    DuplicateRegexMatchesEmpty { number: usize },
 }
 
 enum Matcher {
@@ -257,7 +348,7 @@ pub struct Formatter {
     rules: Vec<CompiledRule>,
     halfwidth: bool,
     exclusions: Vec<char>,
-    duplicate_lines: Vec<DuplicateLineRule>,
+    duplicate_lines: Vec<CompiledDuplicateRule>,
     swap_heading: bool,
     swap_heading_text: String,
     trim_line_start: bool,
@@ -268,6 +359,10 @@ pub struct Formatter {
 impl Formatter {
     /// Compile the settings. Fails if a regex rule is invalid.
     pub fn new(settings: &FormatSettings) -> Result<Self, FormatError> {
+        let mut duplicate_lines = Vec::new();
+        for (i, rule) in settings.duplicate_lines.iter().enumerate() {
+            duplicate_lines.extend(rule.compile(i + 1)?);
+        }
         let mut rules = Vec::new();
         for (i, rule) in settings.rules.iter().enumerate() {
             let number = i + 1;
@@ -295,7 +390,7 @@ impl Formatter {
             rules,
             halfwidth: settings.halfwidth,
             exclusions: settings.halfwidth_exclusions.chars().collect(),
-            duplicate_lines: settings.duplicate_lines.clone(),
+            duplicate_lines,
             swap_heading: settings.swap_heading,
             swap_heading_text: settings.swap_heading_text.clone(),
             trim_line_start: settings.trim_line_start,
@@ -645,6 +740,136 @@ mod tests {
     #[test]
     fn duplicate_rule_keeps_trailing_newline() {
         assert_eq!(previous_rule().apply("前回1\n前回2\n3\n"), "前回1\n3\n");
+    }
+
+    fn regex_rule(pattern: &str, position: MatchPosition, lines: usize) -> DuplicateLineRule {
+        DuplicateLineRule {
+            regex: true,
+            ..DuplicateLineRule::new(pattern, position, lines)
+        }
+    }
+
+    const DATE: &str = r"\d{4}/\d{1,2}/\d{1,2}";
+
+    #[test]
+    fn default_includes_disabled_date_regex_as_third_rule() {
+        let rules = FormatSettings::default().duplicate_lines;
+        assert_eq!(rules.len(), 3);
+        let date = &rules[2];
+        assert!(date.regex && !date.enabled);
+        assert_eq!(date.text, DATE);
+        assert_eq!(date.position, MatchPosition::Contains);
+        assert!(rules.iter().all(|r| r.lines == 4), "{rules:?}");
+        assert_eq!(DuplicateLineRule::default().lines, 4);
+        let mut on = date.clone();
+        on.enabled = true;
+        assert_eq!(
+            on.apply("2026/12/12 CTと比較しました。\n前回CT:2026/10/10"),
+            "2026/12/12 CTと比較しました。"
+        );
+    }
+
+    #[test]
+    fn regex_rule_removes_manual_comparison_line() {
+        let r = regex_rule(DATE, MatchPosition::Contains, 3);
+        assert_eq!(
+            r.apply("2026/12/12 CTと比較しました。\n\n前回CT:2026/10/10\n所見\n"),
+            "2026/12/12 CTと比較しました。\n\n所見\n"
+        );
+    }
+
+    #[test]
+    fn regex_rule_respects_position() {
+        let input = "a 2026/1/2\n2026/3/4 b\nc 2026/5/6 d";
+        // Only the second line starts with a date: a single match, nothing removed.
+        assert_eq!(
+            regex_rule(DATE, MatchPosition::Start, 0).apply(input),
+            input
+        );
+        // Only the first line ends with a date.
+        assert_eq!(regex_rule(DATE, MatchPosition::End, 0).apply(input), input);
+        assert_eq!(
+            regex_rule(DATE, MatchPosition::Contains, 0).apply(input),
+            "a 2026/1/2"
+        );
+        let starts = "2026/1/2 a\nx\n 2026/3/4 b";
+        assert_eq!(
+            regex_rule(DATE, MatchPosition::Start, 0).apply(starts),
+            "2026/1/2 a\nx"
+        );
+        let ends = "a 2026/1/2\nb 2026/3/4 ";
+        assert_eq!(
+            regex_rule(DATE, MatchPosition::End, 0).apply(ends),
+            "a 2026/1/2"
+        );
+    }
+
+    #[test]
+    fn regex_rule_alternation_is_anchored_as_a_whole() {
+        // "^a|b" would match "xb" at the end; the whole pattern must be anchored.
+        let r = regex_rule("a|b", MatchPosition::Start, 0);
+        assert_eq!(r.apply("xb\nyb"), "xb\nyb");
+        assert_eq!(r.apply("a1\nb2"), "a1");
+    }
+
+    #[test]
+    fn regex_metacharacters_are_literal_without_regex() {
+        let r = DuplicateLineRule::new("a.c", MatchPosition::Contains, 0);
+        assert_eq!(r.apply("abc\nabc"), "abc\nabc");
+        assert_eq!(r.apply("a.c1\na.c2"), "a.c1");
+    }
+
+    #[test]
+    fn regex_duplicate_rule_in_formatter() {
+        let s = FormatSettings {
+            duplicate_lines: vec![regex_rule(DATE, MatchPosition::Contains, 3)],
+            ..settings(vec![], "")
+        };
+        assert_eq!(
+            run(&s, "2026/12/12 CTと比較しました。\n前回CT:2026/10/10\n所見"),
+            "2026/12/12 CTと比較しました。\n所見"
+        );
+    }
+
+    #[test]
+    fn invalid_duplicate_regex_is_error_with_number() {
+        let s = FormatSettings {
+            duplicate_lines: vec![
+                DuplicateLineRule::new("前回", MatchPosition::Start, 3),
+                regex_rule("(", MatchPosition::Contains, 3),
+            ],
+            ..settings(vec![], "")
+        };
+        let err = Formatter::new(&s).err().unwrap();
+        assert!(
+            matches!(err, FormatError::InvalidDuplicateRegex { number: 2, .. }),
+            "{err:?}"
+        );
+        assert!(err.to_string().contains("重複行の削除2"), "{err}");
+    }
+
+    #[test]
+    fn duplicate_regex_matching_empty_is_error() {
+        let s = FormatSettings {
+            duplicate_lines: vec![regex_rule(r"\d*", MatchPosition::Contains, 3)],
+            ..settings(vec![], "")
+        };
+        assert!(matches!(
+            Formatter::new(&s).err().unwrap(),
+            FormatError::DuplicateRegexMatchesEmpty { number: 1 }
+        ));
+    }
+
+    #[test]
+    fn disabled_or_empty_duplicate_regex_is_not_checked() {
+        let mut disabled = regex_rule("(", MatchPosition::Contains, 3);
+        disabled.enabled = false;
+        let empty = regex_rule("", MatchPosition::Contains, 3);
+        let s = FormatSettings {
+            duplicate_lines: vec![disabled, empty],
+            ..settings(vec![], "")
+        };
+        assert!(Formatter::new(&s).is_ok());
     }
 
     #[test]
