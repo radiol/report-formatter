@@ -114,8 +114,9 @@ fn copy_format_paste(
         Outcome::Pasted
     };
 
-    // Leave the caret at the start instead of a full selection. The text is
-    // already in place, so a failure here only gets a warning.
+    // Leave the caret at the start instead of a full selection. The keys
+    // reach the target in order after the paste. Moving the caret is
+    // best effort: a failure does not change the outcome.
     thread::sleep(timing.key_delay);
     if !keys.move_to_start() {
         log::warn!("カーソルを先頭に移動できませんでした");
@@ -153,6 +154,7 @@ mod tests {
         copy_works: bool,
         modifiers_held: bool,
         move_fails: bool,
+        paste_fails: bool,
         /// Caret position after the last key operation, `Some(0)` means the start.
         caret: Option<usize>,
     }
@@ -181,6 +183,9 @@ mod tests {
         fn paste(&mut self) -> bool {
             let mut d = self.0.borrow_mut();
             d.log.push("paste");
+            if d.paste_fails {
+                return false;
+            }
             if d.selected {
                 d.field = d.clipboard.clone().unwrap_or_default();
                 d.selected = false;
@@ -268,6 +273,15 @@ mod tests {
         assert_eq!(d.log, ["select_all", "copy", "move_to_start"]);
         assert!(!d.selected);
         assert_eq!(d.caret, Some(0));
+    }
+
+    #[test]
+    fn failed_paste_does_not_move_caret() {
+        let (d, mut k, mut c) = setup("頚部", None);
+        d.borrow_mut().paste_fails = true;
+        let err = run(&mut k, &mut c, &formatter(), TIMING, false).unwrap_err();
+        assert_eq!(err, ActionError::SendInput);
+        assert!(!d.borrow().log.contains(&"move_to_start"));
     }
 
     #[test]
