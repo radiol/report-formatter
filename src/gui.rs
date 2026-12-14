@@ -492,10 +492,17 @@ impl SettingsApp {
         ui.label("半角変換の後に、上から順に行います。");
         ui.separator();
 
-        ui.checkbox(&mut f.swap_heading, "1行目と見出しを入れ替える");
+        ui.checkbox(
+            &mut f.swap_heading,
+            "先頭の比較日の行を、見出し (胸部CT など) の下に移す",
+        );
         ui.horizontal(|ui| {
             ui.add_space(24.0);
-            ui.label("1行目にこの文言を含むとき:");
+            ui.weak("例: 「2026/12/12 CTと比較しました。/ 空行 / 胸部CT」→「胸部CT / 2026/12/12 CTと比較しました。」");
+        });
+        ui.horizontal(|ui| {
+            ui.add_space(24.0);
+            ui.label("比較日の行と見なす文言 (1行目に含むとき):");
             ui.add_enabled_ui(f.swap_heading, |ui| {
                 text_field(ui, &mut f.swap_heading_text, 200.0);
             });
