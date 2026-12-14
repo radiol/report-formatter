@@ -3,6 +3,7 @@
 
 use crate::config::{self, Config};
 use crate::format::{halfwidth_of, DuplicateLineRule, Formatter, MatchPosition, Rule};
+use crate::hotkey_capture::{capture, Capture};
 use anyhow::{anyhow, Result};
 use eframe::egui;
 use global_hotkey::hotkey::HotKey;
@@ -191,6 +192,9 @@ fn text_field(ui: &mut egui::Ui, text: &mut String, width: f32) -> egui::Respons
     response
 }
 
+const PREVIEW_FIELD_ID: &str = "preview_input";
+const HOTKEY_FIELD_ID: &str = "hotkey_field";
+
 /// Human readable name of an excluded character.
 fn char_label(c: char) -> String {
     match c {
@@ -242,6 +246,12 @@ struct SettingsApp {
     status: Option<(String, bool)>,
     confirm_close: bool,
     allow_close: bool,
+    /// True while waiting for the user to press the new hotkey.
+    capturing: bool,
+    /// Why the last pressed key was rejected during capture.
+    capture_hint: Option<&'static str>,
+    /// Keys currently held down, to tell auto-repeat from a fresh press.
+    held_keys: std::collections::HashSet<egui::Key>,
 }
 
 impl SettingsApp {
@@ -259,11 +269,17 @@ impl SettingsApp {
             status: None,
             confirm_close: false,
             allow_close: false,
+            capturing: false,
+            capture_hint: None,
+            held_keys: Default::default(),
         }
     }
 
     fn open_tab(&mut self, tab: Tab) {
         self.tab = tab;
+        if tab != Tab::General {
+            self.capturing = false;
+        }
         if tab == Tab::Log {
             self.load_log();
         }
@@ -346,16 +362,103 @@ impl SettingsApp {
         self.status = None;
     }
 
+    /// Track held keys and, while capturing, take keyboard events out of
+    /// `events` so that no widget (or egui focus handling) sees them. The first
+    /// fresh key press is turned into a hotkey.
+    fn process_capture(&mut self, events: &mut Vec<egui::Event>) {
+        let mut presses = Vec::new();
+        for event in events.iter() {
+            match event {
+                egui::Event::Key {
+                    key,
+                    physical_key,
+                    pressed,
+                    modifiers,
+                    ..
+                } => {
+                    // The physical key is stable while Shift changes the logical one.
+                    let id = physical_key.unwrap_or(*key);
+                    if *pressed {
+                        // egui recomputes `repeat` after this hook, so decide it here.
+                        if self.held_keys.insert(id) {
+                            presses.push((*key, *physical_key, *modifiers));
+                        }
+                    } else {
+                        self.held_keys.remove(&id);
+                    }
+                }
+                // Releases are not delivered while unfocused (egui clears its keys too).
+                egui::Event::WindowFocused(false) => self.held_keys.clear(),
+                _ => {}
+            }
+        }
+        if !self.capturing {
+            return;
+        }
+        events.retain(|e| {
+            // Releases stay so that egui's own key state is cleared too.
+            !matches!(
+                e,
+                egui::Event::Key { pressed: true, .. }
+                    | egui::Event::Text(_)
+                    | egui::Event::Copy
+                    | egui::Event::Cut
+                    | egui::Event::Paste(_)
+                    | egui::Event::Ime(_)
+            )
+        });
+        for (key, physical_key, modifiers) in presses {
+            match capture(modifiers, key, physical_key) {
+                Capture::Done(hotkey) => {
+                    self.draft.hotkey = hotkey;
+                    self.capturing = false;
+                    self.capture_hint = None;
+                    return;
+                }
+                Capture::Cancel => {
+                    self.capturing = false;
+                    self.capture_hint = None;
+                    return;
+                }
+                Capture::Wait => {}
+                Capture::Unsupported => {
+                    self.capture_hint = Some("このキーは使えません");
+                }
+                Capture::NeedsModifier => {
+                    self.capture_hint = Some("Ctrl / Shift / Alt と組み合わせてください");
+                }
+            }
+        }
+    }
+
     fn general_tab(&mut self, ui: &mut egui::Ui) {
         ui.heading("ホットキー");
         ui.horizontal(|ui| {
-            ui.add(egui::TextEdit::singleline(&mut self.draft.hotkey).desired_width(200.0));
+            ui.add(
+                egui::TextEdit::singleline(&mut self.draft.hotkey)
+                    .id(egui::Id::unique(HOTKEY_FIELD_ID))
+                    .desired_width(200.0),
+            );
             match self.draft.hotkey.parse::<HotKey>() {
                 Ok(_) => ui.label("OK"),
                 Err(_) => ui.colored_label(ui.visuals().error_fg_color, "認識できません"),
             };
+            if self.capturing {
+                ui.label("キーを押してください... (Esc で取り消し)");
+                if ui.button("取り消し").clicked() {
+                    self.capturing = false;
+                    self.capture_hint = None;
+                }
+                if let Some(hint) = self.capture_hint {
+                    ui.colored_label(ui.visuals().error_fg_color, hint);
+                }
+            } else if ui.button("キーを押して設定").clicked() {
+                self.capturing = true;
+                self.capture_hint = None;
+            }
         });
         ui.label("例: Ctrl+Shift+F、Ctrl+Alt+F、F9。押すと Ctrl+A → コピー → 整形 → 貼り付け を行います。");
+        ui.label("いま登録されているホットキーを押すと、整形が動きます。");
         ui.separator();
 
         ui.heading("動作");
@@ -592,6 +695,7 @@ impl SettingsApp {
             cols[0].label("入力 (自由に書き換えて試せます)");
             cols[0].add(
                 egui::TextEdit::multiline(&mut self.preview_input)
+                    .id(egui::Id::unique(PREVIEW_FIELD_ID))
                     .desired_rows(5)
                     .desired_width(f32::INFINITY),
             );
@@ -627,6 +731,10 @@ impl SettingsApp {
 }
 
 impl eframe::App for SettingsApp {
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        self.process_capture(&mut raw_input.events);
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.draw(ui);
     }
@@ -775,6 +883,278 @@ mod tests {
             app.open_tab(tab);
             render(&mut app);
         }
+    }
+
+    fn key(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }
+    }
+
+    fn raw_input(events: Vec<egui::Event>) -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1180.0, 840.0),
+            )),
+            events,
+            ..Default::default()
+        }
+    }
+
+    /// Run one frame the way eframe does: hook first, then the UI.
+    fn frame_in(ctx: &egui::Context, app: &mut SettingsApp, events: Vec<egui::Event>) {
+        let mut raw = raw_input(events);
+        eframe::App::raw_input_hook(app, ctx, &mut raw);
+        let mut output = ctx.run_ui(raw, |ui| app.draw(ui));
+        output.textures_delta.clear();
+    }
+
+    /// Run one frame of the app with these input events.
+    fn frame_with(app: &mut SettingsApp, events: Vec<egui::Event>) {
+        frame_in(&egui::Context::default(), app, events);
+    }
+
+    fn capturing_app() -> SettingsApp {
+        let mut app = app();
+        app.open_tab(Tab::General);
+        app.capturing = true;
+        app
+    }
+
+    #[test]
+    fn captured_key_sets_hotkey() {
+        let mut app = capturing_app();
+        let m = egui::Modifiers {
+            ctrl: true,
+            alt: true,
+            ..egui::Modifiers::NONE
+        };
+        frame_with(&mut app, vec![key(egui::Key::J, m)]);
+        assert_eq!(app.draft.hotkey, "Ctrl+Alt+J");
+        assert!(!app.capturing);
+    }
+
+    #[test]
+    fn escape_cancels_capture() {
+        let mut app = capturing_app();
+        frame_with(
+            &mut app,
+            vec![key(egui::Key::Escape, egui::Modifiers::NONE)],
+        );
+        assert_eq!(app.draft.hotkey, Config::default().hotkey);
+        assert!(!app.capturing);
+    }
+
+    #[test]
+    fn rejected_key_keeps_waiting_with_hint() {
+        let mut app = capturing_app();
+        frame_with(&mut app, vec![key(egui::Key::A, egui::Modifiers::NONE)]);
+        assert!(app.capturing);
+        assert_eq!(
+            app.capture_hint,
+            Some("Ctrl / Shift / Alt と組み合わせてください")
+        );
+        assert_eq!(app.draft.hotkey, Config::default().hotkey);
+    }
+
+    #[test]
+    fn ignores_repeat_and_release_events() {
+        let mut app = app();
+        app.open_tab(Tab::General);
+        let ctx = egui::Context::default();
+        // Press while not capturing: the key is now held.
+        frame_in(
+            &ctx,
+            &mut app,
+            vec![key(egui::Key::J, egui::Modifiers::CTRL)],
+        );
+        app.capturing = true;
+        // Auto-repeat whose raw `repeat` flag is false (egui sets it later).
+        frame_in(
+            &ctx,
+            &mut app,
+            vec![key(egui::Key::J, egui::Modifiers::CTRL)],
+        );
+        assert!(app.capturing);
+        let release = egui::Event::Key {
+            key: egui::Key::J,
+            physical_key: None,
+            pressed: false,
+            repeat: false,
+            modifiers: egui::Modifiers::CTRL,
+        };
+        frame_in(&ctx, &mut app, vec![release]);
+        assert!(app.capturing);
+        assert_eq!(app.draft.hotkey, Config::default().hotkey);
+        // After the release, a new press is captured.
+        frame_in(
+            &ctx,
+            &mut app,
+            vec![key(egui::Key::J, egui::Modifiers::CTRL)],
+        );
+        assert_eq!(app.draft.hotkey, "Ctrl+J");
+    }
+
+    #[test]
+    fn release_during_capture_reaches_egui() {
+        let mut app = app();
+        app.open_tab(Tab::General);
+        let ctx = egui::Context::default();
+        frame_in(
+            &ctx,
+            &mut app,
+            vec![key(egui::Key::J, egui::Modifiers::NONE)],
+        );
+        assert!(ctx.input(|i| i.key_down(egui::Key::J)));
+        app.capturing = true;
+        let release = egui::Event::Key {
+            key: egui::Key::J,
+            physical_key: Some(egui::Key::J),
+            pressed: false,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame_in(&ctx, &mut app, vec![release]);
+        app.capturing = false;
+        frame_in(&ctx, &mut app, vec![]);
+        assert!(!ctx.input(|i| i.key_down(egui::Key::J)));
+    }
+
+    #[test]
+    fn escape_after_rejected_key_in_same_frame_cancels() {
+        let mut app = capturing_app();
+        frame_with(
+            &mut app,
+            vec![
+                key(egui::Key::A, egui::Modifiers::NONE),
+                key(egui::Key::Escape, egui::Modifiers::NONE),
+            ],
+        );
+        assert!(!app.capturing);
+    }
+
+    #[test]
+    fn focus_loss_forgets_held_keys() {
+        let mut app = app();
+        app.open_tab(Tab::General);
+        let ctx = egui::Context::default();
+        frame_in(
+            &ctx,
+            &mut app,
+            vec![key(egui::Key::J, egui::Modifiers::CTRL)],
+        );
+        frame_in(&ctx, &mut app, vec![egui::Event::WindowFocused(false)]);
+        app.capturing = true;
+        frame_in(
+            &ctx,
+            &mut app,
+            vec![key(egui::Key::J, egui::Modifiers::CTRL)],
+        );
+        assert_eq!(app.draft.hotkey, "Ctrl+J");
+    }
+
+    #[test]
+    fn capture_consumes_input_events() {
+        let mut app = capturing_app();
+        let mut raw = raw_input(vec![
+            key(egui::Key::A, egui::Modifiers::NONE),
+            egui::Event::Text("a".to_string()),
+            egui::Event::Copy,
+            egui::Event::Paste("x".to_string()),
+            egui::Event::PointerGone,
+        ]);
+        eframe::App::raw_input_hook(&mut app, &egui::Context::default(), &mut raw);
+        assert!(matches!(raw.events.as_slice(), [egui::Event::PointerGone]));
+    }
+
+    fn focus(ctx: &egui::Context, id: &str) {
+        ctx.memory_mut(|m| m.request_focus(egui::Id::unique(id)));
+    }
+
+    #[test]
+    fn enter_in_preview_is_not_delivered_while_capturing() {
+        let mut app = capturing_app();
+        let ctx = egui::Context::default();
+        frame_in(&ctx, &mut app, vec![]);
+        focus(&ctx, PREVIEW_FIELD_ID);
+        frame_in(&ctx, &mut app, vec![]);
+        let before = app.preview_input.clone();
+        frame_in(
+            &ctx,
+            &mut app,
+            vec![
+                key(egui::Key::Enter, egui::Modifiers::NONE),
+                egui::Event::Text("\n".to_string()),
+            ],
+        );
+        assert_eq!(app.preview_input, before);
+        assert!(app.capturing);
+    }
+
+    #[test]
+    fn text_is_not_typed_into_hotkey_field_while_capturing() {
+        let mut app = capturing_app();
+        let ctx = egui::Context::default();
+        frame_in(&ctx, &mut app, vec![]);
+        focus(&ctx, HOTKEY_FIELD_ID);
+        frame_in(&ctx, &mut app, vec![]);
+        frame_in(
+            &ctx,
+            &mut app,
+            vec![
+                key(egui::Key::A, egui::Modifiers::NONE),
+                egui::Event::Text("a".to_string()),
+            ],
+        );
+        assert_eq!(app.draft.hotkey, Config::default().hotkey);
+        assert!(app.capturing);
+        assert!(app.capture_hint.is_some());
+    }
+
+    #[test]
+    fn text_after_captured_key_does_not_change_hotkey() {
+        let mut app = capturing_app();
+        let ctx = egui::Context::default();
+        frame_in(&ctx, &mut app, vec![]);
+        focus(&ctx, HOTKEY_FIELD_ID);
+        frame_in(&ctx, &mut app, vec![]);
+        frame_in(
+            &ctx,
+            &mut app,
+            vec![
+                key(egui::Key::J, egui::Modifiers::CTRL),
+                egui::Event::Text("j".to_string()),
+            ],
+        );
+        assert_eq!(app.draft.hotkey, "Ctrl+J");
+        assert!(!app.capturing);
+    }
+
+    #[test]
+    fn not_capturing_leaves_hotkey_alone() {
+        let mut app = app();
+        app.open_tab(Tab::General);
+        frame_with(&mut app, vec![key(egui::Key::J, egui::Modifiers::CTRL)]);
+        assert_eq!(app.draft.hotkey, Config::default().hotkey);
+    }
+
+    #[test]
+    fn leaving_tab_stops_capture() {
+        let mut app = capturing_app();
+        app.open_tab(Tab::Rules);
+        assert!(!app.capturing);
+    }
+
+    #[test]
+    fn renders_capture_state() {
+        let mut app = capturing_app();
+        app.capture_hint = Some("このキーは使えません");
+        render(&mut app);
     }
 
     #[test]
