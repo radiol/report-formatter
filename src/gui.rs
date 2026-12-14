@@ -1,0 +1,769 @@
+//! Settings window (egui). Runs as its own process: `report-formatter settings`.
+//! The tray process watches config.toml and reloads it after saving here.
+
+use crate::config::{self, Config};
+use crate::format::{halfwidth_of, DuplicateLineRule, Formatter, MatchPosition, Rule};
+use anyhow::{anyhow, Result};
+use eframe::egui;
+use global_hotkey::hotkey::HotKey;
+use std::path::PathBuf;
+
+/// Japanese fonts tried in order. The first readable one is used for CJK text;
+/// eframe's system font provider is the last resort.
+const JAPANESE_FONTS: &[&str] = &[
+    r"C:\Windows\Fonts\YuGothM.ttc",
+    r"C:\Windows\Fonts\meiryo.ttc",
+    r"C:\Windows\Fonts\msgothic.ttc",
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+    "/System/Library/Fonts/ヒラギノ角ゴシック W3.ttc",
+];
+
+pub fn run(path: PathBuf) -> Result<()> {
+    let config = config::load_or_init(&path)?;
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("report-formatter 設定")
+            .with_inner_size([1180.0, 840.0])
+            .with_min_inner_size([640.0, 480.0]),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "report-formatter-settings",
+        options,
+        Box::new(move |cc| {
+            install_japanese_font(&cc.egui_ctx);
+            Ok(Box::new(SettingsApp::new(path, config)))
+        }),
+    )
+    .map_err(|e| anyhow!("設定画面を開けません: {e}"))
+}
+
+fn install_japanese_font(ctx: &egui::Context) {
+    use egui::epaint::text::{FontInsert, FontPriority, InsertFontFamily};
+    let Some(bytes) = JAPANESE_FONTS.iter().find_map(|p| std::fs::read(p).ok()) else {
+        log::warn!("日本語フォントが見つかりません。システムフォントで代用します");
+        return;
+    };
+    let families = [egui::FontFamily::Proportional, egui::FontFamily::Monospace]
+        .into_iter()
+        .map(|family| InsertFontFamily {
+            family,
+            priority: FontPriority::Lowest,
+        })
+        .collect();
+    ctx.add_font(FontInsert::new(
+        "japanese",
+        egui::FontData::from_owned(bytes),
+        families,
+    ));
+}
+
+/// Show control characters as escape sequences so that they can be typed
+/// in a single line text field.
+pub fn escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str(r"\\"),
+            '\n' => out.push_str(r"\n"),
+            '\r' => out.push_str(r"\r"),
+            '\t' => out.push_str(r"\t"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// Inverse of [`escape`]. Unknown sequences are kept as typed.
+pub fn unescape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('n') => out.push('\n'),
+            Some('r') => out.push('\r'),
+            Some('t') => out.push('\t'),
+            Some('\\') => out.push('\\'),
+            Some(other) => {
+                out.push('\\');
+                out.push(other);
+            }
+            None => out.push('\\'),
+        }
+    }
+    out
+}
+
+/// A rule as shown in the editor. Literal text is shown escaped;
+/// a regex pattern is shown as is (regex already understands `\n`).
+#[derive(Clone, PartialEq)]
+struct RuleRow {
+    from: String,
+    to: String,
+    regex: bool,
+    enabled: bool,
+}
+
+impl RuleRow {
+    fn from_rule(rule: &Rule) -> Self {
+        Self {
+            from: if rule.regex {
+                rule.from.clone()
+            } else {
+                escape(&rule.from)
+            },
+            to: escape(&rule.to),
+            regex: rule.regex,
+            enabled: rule.enabled,
+        }
+    }
+
+    fn to_rule(&self) -> Rule {
+        Rule {
+            from: if self.regex {
+                self.from.clone()
+            } else {
+                unescape(&self.from)
+            },
+            to: unescape(&self.to),
+            regex: self.regex,
+            enabled: self.enabled,
+        }
+    }
+}
+
+enum RowAction {
+    Up(usize),
+    Down(usize),
+    Remove(usize),
+}
+
+impl RowAction {
+    fn apply<T>(self, items: &mut Vec<T>) {
+        match self {
+            Self::Up(i) => items.swap(i - 1, i),
+            Self::Down(i) => items.swap(i, i + 1),
+            Self::Remove(i) => {
+                items.remove(i);
+            }
+        }
+    }
+}
+
+/// Up / down / delete buttons for row `i` of `count` rows.
+fn row_buttons(ui: &mut egui::Ui, i: usize, count: usize, action: &mut Option<RowAction>) {
+    ui.horizontal(|ui| {
+        if ui.add_enabled(i > 0, egui::Button::new("↑")).clicked() {
+            *action = Some(RowAction::Up(i));
+        }
+        if ui
+            .add_enabled(i + 1 < count, egui::Button::new("↓"))
+            .clicked()
+        {
+            *action = Some(RowAction::Down(i));
+        }
+        if ui.button("削除").clicked() {
+            *action = Some(RowAction::Remove(i));
+        }
+    });
+}
+
+/// Human readable name of an excluded character.
+fn char_label(c: char) -> String {
+    match c {
+        '\u{3000}' => "全角スペース".to_string(),
+        c if c.is_whitespace() || c.is_control() => format!("U+{:04X}", c as u32),
+        c => c.to_string(),
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tab {
+    Rules,
+    Halfwidth,
+    DuplicateLines,
+    General,
+}
+
+impl Tab {
+    const ALL: [Tab; 4] = [
+        Tab::Rules,
+        Tab::Halfwidth,
+        Tab::DuplicateLines,
+        Tab::General,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Tab::Rules => "置換ルール",
+            Tab::Halfwidth => "半角変換",
+            Tab::DuplicateLines => "重複行の削除",
+            Tab::General => "ホットキー・動作",
+        }
+    }
+}
+
+struct SettingsApp {
+    path: PathBuf,
+    saved: Config,
+    draft: Config,
+    rows: Vec<RuleRow>,
+    preview_input: String,
+    exclusion_input: String,
+    tab: Tab,
+    status: Option<(String, bool)>,
+    confirm_close: bool,
+    allow_close: bool,
+}
+
+impl SettingsApp {
+    fn new(path: PathBuf, config: Config) -> Self {
+        let rows = config.format.rules.iter().map(RuleRow::from_rule).collect();
+        Self {
+            path,
+            saved: config.clone(),
+            draft: config,
+            rows,
+            preview_input: "前回 2026/01/05 CT\n前回 2026/01/05 CT\n2026/01/05のCTと比較しました。\n2026/01/05のCTと比較しました。\n頚部ＣＴ，CRLF肝Ｓ８に１０ｍｍ大の結節あり！".to_string(),
+            exclusion_input: String::new(),
+            tab: Tab::Rules,
+            status: None,
+            confirm_close: false,
+            allow_close: false,
+        }
+    }
+
+    /// The config as it would be saved.
+    fn built(&self) -> Config {
+        let mut config = self.draft.clone();
+        config.format.rules = self.rows.iter().map(RuleRow::to_rule).collect();
+        config
+    }
+
+    fn validate(config: &Config) -> Result<Formatter, String> {
+        config
+            .hotkey
+            .parse::<HotKey>()
+            .map_err(|e| format!("ホットキー: {e}"))?;
+        Formatter::new(&config.format).map_err(|e| e.to_string())
+    }
+
+    fn save(&mut self) -> bool {
+        let config = self.built();
+        if let Err(e) = Self::validate(&config) {
+            self.status = Some((e, true));
+            return false;
+        }
+        match config::save(&self.path, &config) {
+            Ok(()) => {
+                self.saved = config;
+                self.status = Some(("保存しました".to_string(), false));
+                true
+            }
+            Err(e) => {
+                self.status = Some((format!("保存に失敗しました: {e:#}"), true));
+                false
+            }
+        }
+    }
+
+    fn revert(&mut self) {
+        self.draft = self.saved.clone();
+        self.rows = self
+            .draft
+            .format
+            .rules
+            .iter()
+            .map(RuleRow::from_rule)
+            .collect();
+        self.status = None;
+    }
+
+    fn general_tab(&mut self, ui: &mut egui::Ui) {
+        ui.heading("ホットキー");
+        ui.horizontal(|ui| {
+            ui.add(egui::TextEdit::singleline(&mut self.draft.hotkey).desired_width(200.0));
+            match self.draft.hotkey.parse::<HotKey>() {
+                Ok(_) => ui.label("OK"),
+                Err(_) => ui.colored_label(ui.visuals().error_fg_color, "認識できません"),
+            };
+        });
+        ui.label("例: Ctrl+Shift+F、Ctrl+Alt+F、F9。押すと Ctrl+A → コピー → 整形 → 貼り付け を行います。");
+        ui.separator();
+
+        ui.heading("動作");
+        ui.checkbox(
+            &mut self.draft.restore_clipboard,
+            "貼り付け後、クリップボードを元の内容に戻す",
+        );
+        egui::Grid::new("timing").num_columns(2).show(ui, |ui| {
+            ui.label("キー操作の間隔");
+            ui.add(
+                egui::DragValue::new(&mut self.draft.key_delay_ms)
+                    .range(10..=1000)
+                    .suffix(" ms"),
+            );
+            ui.end_row();
+            ui.label("コピーを待つ時間の上限");
+            ui.add(
+                egui::DragValue::new(&mut self.draft.copy_timeout_ms)
+                    .range(100..=10000)
+                    .suffix(" ms"),
+            );
+            ui.end_row();
+        });
+        ui.label("貼り付けがうまくいかないときは「キー操作の間隔」を長くしてください。");
+        ui.separator();
+
+        ui.heading("設定ファイル");
+        let mode = if config::is_portable(&self.path) {
+            "ポータブル (exe と同じフォルダ)"
+        } else {
+            "ユーザーごとの設定フォルダ"
+        };
+        ui.label(format!("使用中: {} [{mode}]", self.path.display()));
+        ui.label(format!(
+            "exe と同じフォルダに {} があると、そちらを優先して読み書きします。ログも同じフォルダに出力します。",
+            config::PORTABLE_FILE_NAME
+        ));
+        if !config::is_portable(&self.path)
+            && ui
+                .button("今の設定を exe と同じフォルダにコピーしてポータブルにする")
+                .clicked()
+        {
+            self.make_portable();
+        }
+    }
+
+    fn make_portable(&mut self) {
+        let target = std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(|d| d.join(config::PORTABLE_FILE_NAME)));
+        let Some(target) = target else {
+            self.status = Some(("exe の場所がわかりません".to_string(), true));
+            return;
+        };
+        if target.exists() {
+            self.status = Some((format!("{} は既にあります", target.display()), true));
+            return;
+        }
+        match config::save(&target, &self.saved) {
+            Ok(()) => {
+                self.path = target;
+                self.status = Some((
+                    "ポータブル設定を作成しました。常駐中の report-formatter を終了して起動し直すと切り替わります。".to_string(),
+                    false,
+                ));
+            }
+            Err(e) => self.status = Some((format!("作成できませんでした: {e:#}"), true)),
+        }
+    }
+
+    fn halfwidth_tab(&mut self, ui: &mut egui::Ui) {
+        let f = &mut self.draft.format;
+        ui.checkbox(
+            &mut f.halfwidth,
+            "全角英数字・記号・全角スペースを半角にする",
+        );
+        ui.label("置換ルールを適用した後に行います。");
+        ui.separator();
+
+        ui.add_enabled_ui(f.halfwidth, |ui| {
+            ui.heading("半角にしない文字");
+            let mut remove = None;
+            egui::Grid::new("exclusions")
+                .num_columns(3)
+                .striped(true)
+                .show(ui, |ui| {
+                    for (i, c) in f.halfwidth_exclusions.chars().enumerate() {
+                        ui.label(egui::RichText::new(char_label(c)).size(18.0));
+                        if halfwidth_of(c).is_none() {
+                            ui.label("(もともと変換されない文字)");
+                        } else {
+                            ui.label("");
+                        }
+                        if ui.button("削除").clicked() {
+                            remove = Some(i);
+                        }
+                        ui.end_row();
+                    }
+                });
+            if let Some(i) = remove {
+                f.halfwidth_exclusions = f
+                    .halfwidth_exclusions
+                    .chars()
+                    .enumerate()
+                    .filter(|&(j, _)| j != i)
+                    .map(|(_, c)| c)
+                    .collect();
+            }
+
+            ui.horizontal(|ui| {
+                ui.label("追加する文字");
+                let edit = ui.add(
+                    egui::TextEdit::singleline(&mut self.exclusion_input).desired_width(160.0),
+                );
+                let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                if ui.button("追加").clicked() || enter {
+                    for c in self.exclusion_input.chars() {
+                        if !f.halfwidth_exclusions.contains(c) {
+                            f.halfwidth_exclusions.push(c);
+                        }
+                    }
+                    self.exclusion_input.clear();
+                }
+            });
+            ui.label("複数の文字をまとめて入力できます。全角スペースは「　」をそのまま入力してください。");
+        });
+    }
+
+    fn duplicate_lines_tab(&mut self, ui: &mut egui::Ui) {
+        ui.label("先頭から指定した行数の中に、条件に合う行が2つ以上あれば、最初の1行だけを残して残りを削除します。");
+        ui.label("置換ルールより先に、上の設定から順に適用します。行頭・行末の空白は無視します。");
+        ui.separator();
+
+        let text_width = (ui.available_width() - 500.0).max(300.0);
+        let rules = &mut self.draft.format.duplicate_lines;
+        let mut action = None;
+        let count = rules.len();
+        egui::Grid::new("duplicate_lines")
+            .num_columns(6)
+            .striped(true)
+            .spacing([8.0, 4.0])
+            .show(ui, |ui| {
+                ui.label("No.");
+                ui.label("有効");
+                ui.label("文言");
+                ui.label("条件");
+                ui.label("先頭から");
+                ui.label("");
+                ui.end_row();
+
+                for (i, rule) in rules.iter_mut().enumerate() {
+                    ui.label(format!("{}", i + 1));
+                    ui.checkbox(&mut rule.enabled, "");
+                    ui.add(egui::TextEdit::singleline(&mut rule.text).desired_width(text_width));
+                    egui::ComboBox::from_id_salt(("position", i))
+                        .selected_text(rule.position.label())
+                        .show_ui(ui, |ui| {
+                            for p in MatchPosition::ALL {
+                                ui.selectable_value(&mut rule.position, p, p.label());
+                            }
+                        });
+                    ui.horizontal(|ui| {
+                        ui.add(egui::DragValue::new(&mut rule.lines).range(0..=100));
+                        ui.label(if rule.lines == 0 {
+                            "行 (すべての行)"
+                        } else {
+                            "行"
+                        });
+                    });
+                    row_buttons(ui, i, count, &mut action);
+                    ui.end_row();
+                }
+            });
+        if let Some(action) = action {
+            action.apply(rules);
+        }
+        if ui.button("+ 設定を追加").clicked() {
+            rules.push(DuplicateLineRule::default());
+        }
+        ui.label("行数を 0 にすると、すべての行を対象にします。");
+    }
+
+    fn rules_tab(&mut self, ui: &mut egui::Ui) {
+        ui.label("上から順に1回ずつ適用します。半角変換はこの後に行うので、置換前は変換前の文字 (全角のまま) で書いてください。");
+        ui.label(r"改行は \n、タブは \t、\ 自体は \\ と入力します。正規表現では置換後に $1 などが使えます。");
+        ui.separator();
+
+        // The two text columns share the width left by the fixed columns.
+        let field_width = ((ui.available_width() - 330.0) / 2.0).max(240.0);
+        let mut action = None;
+        let count = self.rows.len();
+        egui::Grid::new("rules")
+            .num_columns(6)
+            .striped(true)
+            .spacing([8.0, 4.0])
+            .show(ui, |ui| {
+                ui.label("No.");
+                ui.label("有効");
+                ui.label("正規表現");
+                ui.label("置換前");
+                ui.label("置換後");
+                ui.label("");
+                ui.end_row();
+
+                for (i, row) in self.rows.iter_mut().enumerate() {
+                    ui.label(format!("{}", i + 1));
+                    ui.checkbox(&mut row.enabled, "");
+                    ui.checkbox(&mut row.regex, "");
+                    ui.add(egui::TextEdit::singleline(&mut row.from).desired_width(field_width));
+                    ui.add(egui::TextEdit::singleline(&mut row.to).desired_width(field_width));
+                    row_buttons(ui, i, count, &mut action);
+                    ui.end_row();
+                }
+            });
+        if let Some(action) = action {
+            action.apply(&mut self.rows);
+        }
+        if ui.button("+ ルールを追加").clicked() {
+            self.rows.push(RuleRow::from_rule(&Rule::default()));
+        }
+    }
+
+    fn preview_section(&mut self, ui: &mut egui::Ui, result: &Result<Formatter, String>) {
+        ui.add_space(4.0);
+        ui.strong("プレビュー");
+        let output = match result {
+            Ok(formatter) => formatter.format(&self.preview_input),
+            Err(e) => {
+                ui.colored_label(ui.visuals().error_fg_color, e);
+                String::new()
+            }
+        };
+        ui.columns(2, |cols| {
+            cols[0].label("入力 (自由に書き換えて試せます)");
+            cols[0].add(
+                egui::TextEdit::multiline(&mut self.preview_input)
+                    .desired_rows(5)
+                    .desired_width(f32::INFINITY),
+            );
+            cols[1].label("整形結果");
+            let mut output = output;
+            cols[1].add(
+                egui::TextEdit::multiline(&mut output)
+                    .desired_rows(5)
+                    .desired_width(f32::INFINITY)
+                    .interactive(false),
+            );
+        });
+    }
+
+    fn close_dialog(&mut self, ctx: &egui::Context) {
+        egui::Modal::new(egui::Id::unique("confirm_close")).show(ctx, |ui| {
+            ui.label("保存していない変更があります。");
+            ui.horizontal(|ui| {
+                if ui.button("保存して閉じる").clicked() && self.save() {
+                    self.allow_close = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                if ui.button("保存せずに閉じる").clicked() {
+                    self.allow_close = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                if ui.button("キャンセル").clicked() {
+                    self.confirm_close = false;
+                }
+            });
+        });
+    }
+}
+
+impl eframe::App for SettingsApp {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.draw(ui);
+    }
+}
+
+impl SettingsApp {
+    fn draw(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        let dirty = self.built() != self.saved;
+        let result = Self::validate(&self.built());
+
+        if ctx.input(|i| i.viewport().close_requested()) && dirty && !self.allow_close {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.confirm_close = true;
+        }
+
+        egui::Panel::bottom("buttons").show(ui, |ui| {
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(dirty && result.is_ok(), egui::Button::new("保存"))
+                    .clicked()
+                {
+                    self.save();
+                }
+                if ui
+                    .add_enabled(dirty, egui::Button::new("変更を取り消す"))
+                    .clicked()
+                {
+                    self.revert();
+                }
+                if dirty {
+                    ui.label("未保存の変更があります");
+                }
+                if let Some((msg, is_error)) = &self.status {
+                    if *is_error {
+                        ui.colored_label(ui.visuals().error_fg_color, msg);
+                    } else {
+                        ui.label(msg);
+                    }
+                }
+            });
+            ui.label(format!("設定ファイル: {}", self.path.display()));
+            ui.add_space(6.0);
+        });
+
+        egui::Panel::bottom("preview")
+            .resizable(true)
+            .default_size(200.0)
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    self.preview_section(ui, &result);
+                });
+            });
+
+        egui::Panel::top("tabs").show(ui, |ui| {
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                for tab in Tab::ALL {
+                    ui.selectable_value(&mut self.tab, tab, tab.label());
+                }
+            });
+            ui.add_space(4.0);
+        });
+
+        egui::CentralPanel::default().show(ui, |ui| {
+            egui::ScrollArea::both().show(ui, |ui| match self.tab {
+                Tab::Rules => self.rules_tab(ui),
+                Tab::Halfwidth => self.halfwidth_tab(ui),
+                Tab::DuplicateLines => self.duplicate_lines_tab(ui),
+                Tab::General => self.general_tab(ui),
+            });
+        });
+
+        if self.confirm_close {
+            self.close_dialog(&ctx);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Render a few frames without a window to catch panics in the layout code.
+    fn render(app: &mut SettingsApp) {
+        let ctx = egui::Context::default();
+        for _ in 0..3 {
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| app.draw(ui));
+            output.textures_delta.clear();
+        }
+    }
+
+    fn app() -> SettingsApp {
+        SettingsApp::new(PathBuf::from("/nonexistent/config.toml"), Config::default())
+    }
+
+    #[test]
+    fn renders_every_tab() {
+        let mut app = app();
+        app.draft.format.halfwidth_exclusions.push('\t');
+        for tab in Tab::ALL {
+            app.tab = tab;
+            render(&mut app);
+        }
+    }
+
+    #[test]
+    fn row_action_moves_and_removes() {
+        let mut v = vec![1, 2, 3];
+        RowAction::Up(2).apply(&mut v);
+        assert_eq!(v, [1, 3, 2]);
+        RowAction::Down(0).apply(&mut v);
+        assert_eq!(v, [3, 1, 2]);
+        RowAction::Remove(1).apply(&mut v);
+        assert_eq!(v, [3, 2]);
+    }
+
+    #[test]
+    fn char_labels() {
+        assert_eq!(char_label('\u{3000}'), "全角スペース");
+        assert_eq!(char_label('\t'), "U+0009");
+        assert_eq!(char_label('！'), "！");
+    }
+
+    #[test]
+    fn renders_invalid_and_dirty_state() {
+        let mut app = app();
+        app.draft.hotkey = "Ctrl+Nope".to_string();
+        app.rows.push(RuleRow::from_rule(&Rule::regex("(", "")));
+        app.confirm_close = true;
+        render(&mut app);
+        assert!(SettingsApp::validate(&app.built()).is_err());
+    }
+
+    #[test]
+    fn save_rejects_invalid_config() {
+        let mut app = app();
+        app.rows.push(RuleRow::from_rule(&Rule::regex("(", "")));
+        assert!(!app.save());
+        assert!(app.status.as_ref().is_some_and(|(_, err)| *err));
+    }
+
+    #[test]
+    fn save_and_revert() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let mut app = SettingsApp::new(path.clone(), Config::default());
+        // The user types the escape sequence; a real newline is saved.
+        app.rows.push(RuleRow {
+            from: r"\n\n".to_string(),
+            to: r"\n".to_string(),
+            regex: false,
+            enabled: true,
+        });
+        assert!(app.save());
+        let saved = config::load_or_init(&path).unwrap();
+        assert_eq!(
+            saved.format.rules.last().unwrap(),
+            &Rule::literal("\n\n", "\n")
+        );
+        assert_eq!(saved, app.saved);
+
+        app.draft.hotkey = "F9".to_string();
+        app.revert();
+        assert_eq!(app.built(), app.saved);
+    }
+
+    #[test]
+    fn escape_roundtrip() {
+        for s in ["a\nb", "\\n", "tab\there", "\r\n", "普通の文字", "\\", ""] {
+            assert_eq!(unescape(&escape(s)), s, "{s:?}");
+        }
+    }
+
+    #[test]
+    fn escape_shows_control_characters() {
+        assert_eq!(escape("a\nb\\c"), r"a\nb\\c");
+    }
+
+    #[test]
+    fn unescape_keeps_unknown_sequences() {
+        assert_eq!(unescape(r"\d\n"), "\\d\n");
+        assert_eq!(unescape("end\\"), "end\\");
+    }
+
+    #[test]
+    fn regex_rule_pattern_is_not_escaped() {
+        let rule = Rule::regex(r"(\d+)\s*mm", "${1}mm");
+        let row = RuleRow::from_rule(&rule);
+        assert_eq!(row.from, r"(\d+)\s*mm");
+        assert_eq!(row.to_rule(), rule);
+    }
+
+    #[test]
+    fn literal_rule_roundtrip_through_row() {
+        let rule = Rule::literal("\n\n", "\n");
+        let row = RuleRow::from_rule(&rule);
+        assert_eq!(row.from, r"\n\n");
+        assert_eq!(row.to_rule(), rule);
+    }
+}

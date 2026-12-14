@@ -1,0 +1,30 @@
+[package]
+name = "report-formatter"
+version = "0.3.0"
+edition = "2021"
+
+[dependencies]
+anyhow = "1.0"
+dirs = "6.0"
+eframe = { version = "0.38", default-features = false, features = ["clipboard", "default_fonts", "glow", "system_fonts", "wayland", "x11"] }
+env_logger = "0.11"
+global-hotkey = "0.11"
+log = "0.4"
+regex = "1.10"
+serde = { version = "1.0", features = ["derive"] }
+tempfile = "3.12"
+thiserror = "2.0"
+toml = { version = "1", features = ["preserve_order"] }
+
+[target.'cfg(windows)'.dependencies]
+arboard = "3.7"
+notify = "8.0"
+tray-icon = "0.28"
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }
