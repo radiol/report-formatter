@@ -8,6 +8,11 @@
 //!    output of the rules above it, but never re-scans its own output.
 //! 4. Convert full-width ASCII to half-width. Rules therefore have to be
 //!    written against the original (possibly full-width) text.
+//! 5. Swap the heading: if the first line contains the configured text, move
+//!    the first following non-blank line to the top.
+//! 6. Trim spaces (U+0020 and U+3000) at the start of each line.
+//! 7. Trim spaces (U+0020 and U+3000) at the end of each line.
+//! 8. Collapse runs of blank lines into a single blank line.
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -720,6 +725,27 @@ mod tests {
         assert_eq!(
             Formatter::new(&s).unwrap().format(input),
             "胸部CT\n2026/12/12 CTと比較しました。\n\n所見, あり\n"
+        );
+    }
+
+    #[test]
+    fn cleanup_runs_after_halfwidth_conversion() {
+        let mut s = FormatSettings {
+            halfwidth_exclusions: String::new(),
+            swap_heading_text: "CTと比較".to_string(),
+            ..FormatSettings::default()
+        };
+        s.duplicate_lines.clear();
+        s.rules.clear();
+        // Full-width "CT" in line 1 only matches the swap text after half-width
+        // conversion. U+3000-only lines become " " and are empty only after trim.
+        let input = "\u{ff23}\u{ff34}と比較した\n\u{3000}\n胸部\u{ff23}\u{ff34}\n\u{3000}\n\u{3000}\n所見\u{3000}あり\n";
+        // halfwidth: "CTと比較した", " ", "胸部CT", " ", " ", "所見 あり", ""
+        // swap:      "胸部CT", "CTと比較した", " ", " ", "所見 あり", ""
+        // trim:      the two " " lines become ""; collapse leaves one blank line
+        assert_eq!(
+            Formatter::new(&s).unwrap().format(input),
+            "胸部CT\nCTと比較した\n\n所見 あり\n"
         );
     }
 
