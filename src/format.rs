@@ -109,12 +109,15 @@ pub struct DuplicateLineRule {
     pub regex: bool,
 }
 
+/// Lines from the top inspected by the default duplicate line rules.
+const DEFAULT_DUPLICATE_LINES: usize = 4;
+
 impl Default for DuplicateLineRule {
     fn default() -> Self {
         Self {
             text: String::new(),
             position: MatchPosition::Start,
-            lines: 3,
+            lines: DEFAULT_DUPLICATE_LINES,
             enabled: true,
             regex: false,
         }
@@ -260,14 +263,22 @@ impl Default for FormatSettings {
     fn default() -> Self {
         Self {
             duplicate_lines: vec![
-                DuplicateLineRule::new("前回", MatchPosition::Start, 3),
-                DuplicateLineRule::new("と比較しました。", MatchPosition::End, 3),
+                DuplicateLineRule::new("前回", MatchPosition::Start, DEFAULT_DUPLICATE_LINES),
+                DuplicateLineRule::new(
+                    "と比較しました。",
+                    MatchPosition::End,
+                    DEFAULT_DUPLICATE_LINES,
+                ),
                 // A date anywhere, e.g. a hand-written "前回CT:2026/10/10".
                 // Off by default because it may also match a date in findings.
                 DuplicateLineRule {
                     enabled: false,
                     regex: true,
-                    ..DuplicateLineRule::new(r"\d{4}/\d{1,2}/\d{1,2}", MatchPosition::Contains, 3)
+                    ..DuplicateLineRule::new(
+                        r"\d{4}/\d{1,2}/\d{1,2}",
+                        MatchPosition::Contains,
+                        DEFAULT_DUPLICATE_LINES,
+                    )
                 },
             ],
             halfwidth: true,
@@ -748,7 +759,8 @@ mod tests {
         assert!(date.regex && !date.enabled);
         assert_eq!(date.text, DATE);
         assert_eq!(date.position, MatchPosition::Contains);
-        assert_eq!(date.lines, 3);
+        assert!(rules.iter().all(|r| r.lines == 4), "{rules:?}");
+        assert_eq!(DuplicateLineRule::default().lines, 4);
         let mut on = date.clone();
         on.enabled = true;
         assert_eq!(
