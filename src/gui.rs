@@ -20,13 +20,20 @@ const JAPANESE_FONTS: &[&str] = &[
     "/System/Library/Fonts/ヒラギノ角ゴシック W3.ttc",
 ];
 
+/// Initial size of the settings window: large enough for the tables.
+const WINDOW_SIZE: [f32; 2] = [840.0, 620.0];
+const MIN_WINDOW_SIZE: [f32; 2] = [640.0, 480.0];
+/// Width of each text field in the tables. Fixed, so that a narrower
+/// window scrolls the table instead of shrinking it.
+const TABLE_FIELD_WIDTH: f32 = 220.0;
+
 pub fn run(path: PathBuf, show_log: bool) -> Result<()> {
     let config = config::load_or_init(&path)?;
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("report-formatter 設定")
-            .with_inner_size([1180.0, 840.0])
-            .with_min_inner_size([640.0, 480.0]),
+            .with_inner_size(WINDOW_SIZE)
+            .with_min_inner_size(MIN_WINDOW_SIZE),
         ..Default::default()
     };
     eframe::run_native(
@@ -195,6 +202,19 @@ fn text_field(ui: &mut egui::Ui, text: &mut String, width: f32) -> egui::Respons
 const PREVIEW_FIELD_ID: &str = "preview_input";
 const HOTKEY_FIELD_ID: &str = "hotkey_field";
 
+/// A table that keeps its width and scrolls sideways when the window is
+/// narrower than the table.
+fn table(ui: &mut egui::Ui, id: &str, add: impl FnOnce(&mut egui::Ui)) {
+    let output = egui::ScrollArea::horizontal().id_salt(id).show(ui, add);
+    #[cfg(test)]
+    tests::TABLE_FITS.with(|t| {
+        t.borrow_mut()
+            .push(output.content_size.x <= output.inner_rect.width() + 0.5)
+    });
+    #[cfg(not(test))]
+    let _ = output;
+}
+
 /// Human readable name of an excluded character.
 fn char_label(c: char) -> String {
     match c {
@@ -215,10 +235,11 @@ enum Tab {
 }
 
 impl Tab {
+    /// In the order the formatter applies them.
     const ALL: [Tab; 6] = [
+        Tab::DuplicateLines,
         Tab::Rules,
         Tab::Halfwidth,
-        Tab::DuplicateLines,
         Tab::LineCleanup,
         Tab::General,
         Tab::Log,
@@ -267,7 +288,7 @@ impl SettingsApp {
             rows,
             preview_input: "前回 2026/01/05 CT\n前回 2026/01/05 CT\n2026/01/05のCTと比較しました。\n2026/01/05のCTと比較しました。\n頚部ＣＴ，CRLF肝Ｓ８に１０ｍｍ大の結節あり！".to_string(),
             exclusion_input: String::new(),
-            tab: Tab::Rules,
+            tab: Tab::ALL[0],
             log_text: String::new(),
             status: None,
             confirm_close: false,
@@ -435,7 +456,7 @@ impl SettingsApp {
     }
 
     fn general_tab(&mut self, ui: &mut egui::Ui) {
-        ui.heading("ホットキー");
+        ui.strong("ホットキー");
         ui.horizontal(|ui| {
             ui.add(
                 egui::TextEdit::singleline(&mut self.draft.hotkey)
@@ -464,7 +485,7 @@ impl SettingsApp {
         ui.label("いま登録されているホットキーを押すと、整形が動きます。");
         ui.separator();
 
-        ui.heading("動作");
+        ui.strong("動作");
         ui.checkbox(
             &mut self.draft.restore_clipboard,
             "貼り付け後、クリップボードを元の内容に戻す",
@@ -488,7 +509,7 @@ impl SettingsApp {
         ui.label("貼り付けがうまくいかないときは「キー操作の間隔」を長くしてください。");
         ui.separator();
 
-        ui.heading("設定ファイル");
+        ui.strong("設定ファイル");
         let mode = if config::is_portable(&self.path) {
             "ポータブル (exe と同じフォルダ)"
         } else {
@@ -534,22 +555,26 @@ impl SettingsApp {
 
     fn halfwidth_tab(&mut self, ui: &mut egui::Ui) {
         let f = &mut self.draft.format;
+        ui.label(
+            "全角英数字・記号 (！〜～) と全角スペースを半角にします。置換ルールの後に行います。",
+        );
+        ui.separator();
+
         ui.checkbox(
             &mut f.halfwidth,
             "全角英数字・記号・全角スペースを半角にする",
         );
-        ui.label("置換ルールを適用した後に行います。");
-        ui.separator();
-
+        ui.add_space(4.0);
         ui.add_enabled_ui(f.halfwidth, |ui| {
-            ui.heading("半角にしない文字");
+            ui.strong("半角にしない文字");
             let mut remove = None;
             egui::Grid::new("exclusions")
                 .num_columns(3)
                 .striped(true)
+                .spacing([8.0, 4.0])
                 .show(ui, |ui| {
                     for (i, c) in f.halfwidth_exclusions.chars().enumerate() {
-                        ui.label(egui::RichText::new(char_label(c)).size(18.0));
+                        ui.label(char_label(c));
                         if halfwidth_of(c).is_none() {
                             ui.label("(もともと変換されない文字)");
                         } else {
@@ -573,9 +598,7 @@ impl SettingsApp {
 
             ui.horizontal(|ui| {
                 ui.label("追加する文字");
-                let edit = ui.add(
-                    egui::TextEdit::singleline(&mut self.exclusion_input).desired_width(160.0),
-                );
+                let edit = text_field(ui, &mut self.exclusion_input, 160.0);
                 let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 if ui.button("追加").clicked() || enter {
                     for c in self.exclusion_input.chars() {
@@ -592,7 +615,7 @@ impl SettingsApp {
 
     fn line_cleanup_tab(&mut self, ui: &mut egui::Ui) {
         let f = &mut self.draft.format;
-        ui.label("半角変換の後に、上から順に行います。");
+        ui.label("比較日の行の移動と、スペース・空行の整理を行います。半角変換の後に、上から順に行います。");
         ui.separator();
 
         ui.checkbox(
@@ -616,55 +639,56 @@ impl SettingsApp {
 
     fn duplicate_lines_tab(&mut self, ui: &mut egui::Ui) {
         ui.label("先頭から指定した行数の中に、条件に合う行が2つ以上あれば、最初の1行だけを残して残りを削除します。");
-        ui.label("置換ルールより先に、上の設定から順に適用します。行頭・行末の空白は無視します。");
+        ui.label("最初に行う処理です。上の条件から順に適用します。行頭・行末の空白は無視して判定します。");
         ui.separator();
 
-        let text_width = ((ui.available_width() - 560.0) / 2.0).max(150.0);
         let rules = &mut self.draft.format.duplicate_lines;
         let mut action = None;
         let count = rules.len();
-        egui::Grid::new("duplicate_lines")
-            .num_columns(7)
-            .striped(true)
-            .spacing([8.0, 4.0])
-            .show(ui, |ui| {
-                ui.label("No.");
-                ui.label("有効");
-                ui.label("正規表現");
-                ui.label("文言");
-                ui.label("条件");
-                ui.label("先頭から");
-                ui.label("");
-                ui.end_row();
-
-                for (i, rule) in rules.iter_mut().enumerate() {
-                    ui.label(format!("{}", i + 1));
-                    ui.checkbox(&mut rule.enabled, "");
-                    ui.checkbox(&mut rule.regex, "");
-                    text_field(ui, &mut rule.text, text_width);
-                    egui::ComboBox::from_id_salt(("position", i))
-                        .selected_text(rule.position.label())
-                        .show_ui(ui, |ui| {
-                            for p in MatchPosition::ALL {
-                                ui.selectable_value(&mut rule.position, p, p.label());
-                            }
-                        });
-                    ui.horizontal(|ui| {
-                        ui.add(egui::DragValue::new(&mut rule.lines).range(0..=100));
-                        ui.label(if rule.lines == 0 {
-                            "行 (すべての行)"
-                        } else {
-                            "行"
-                        });
-                    });
-                    row_buttons(ui, i, count, &mut action);
+        table(ui, "duplicate_lines_table", |ui| {
+            egui::Grid::new("duplicate_lines")
+                .num_columns(7)
+                .striped(true)
+                .spacing([8.0, 4.0])
+                .show(ui, |ui| {
+                    ui.label("No.");
+                    ui.label("有効");
+                    ui.label("正規表現");
+                    ui.label("文言");
+                    ui.label("条件");
+                    ui.label("先頭から");
+                    ui.label("");
                     ui.end_row();
-                }
-            });
+
+                    for (i, rule) in rules.iter_mut().enumerate() {
+                        ui.label(format!("{}", i + 1));
+                        ui.checkbox(&mut rule.enabled, "");
+                        ui.checkbox(&mut rule.regex, "");
+                        text_field(ui, &mut rule.text, TABLE_FIELD_WIDTH);
+                        egui::ComboBox::from_id_salt(("position", i))
+                            .selected_text(rule.position.label())
+                            .show_ui(ui, |ui| {
+                                for p in MatchPosition::ALL {
+                                    ui.selectable_value(&mut rule.position, p, p.label());
+                                }
+                            });
+                        ui.horizontal(|ui| {
+                            ui.add(egui::DragValue::new(&mut rule.lines).range(0..=100));
+                            ui.label(if rule.lines == 0 {
+                                "行 (すべての行)"
+                            } else {
+                                "行"
+                            });
+                        });
+                        row_buttons(ui, i, count, &mut action);
+                        ui.end_row();
+                    }
+                });
+        });
         if let Some(action) = action {
             action.apply(rules);
         }
-        if ui.button("+ 設定を追加").clicked() {
+        if ui.button("+ 条件を追加").clicked() {
             rules.push(DuplicateLineRule::default());
         }
         ui.label("行数を 0 にすると、すべての行を対象にします。");
@@ -672,37 +696,37 @@ impl SettingsApp {
     }
 
     fn rules_tab(&mut self, ui: &mut egui::Ui) {
-        ui.label("上から順に1回ずつ適用します。半角変換はこの後に行うので、置換前は変換前の文字 (全角のまま) で書いてください。");
+        ui.label("上から順に1回ずつ適用します。半角変換より前に行うので、置換前は変換前の文字 (全角のまま) で書いてください。");
         ui.label(r"改行は \n、タブは \t、\ 自体は \\ と入力します。正規表現では置換後に $1 などが使えます。");
         ui.separator();
 
-        // The two text columns share half of the width left by the fixed columns.
-        let field_width = ((ui.available_width() - 330.0) / 4.0).max(120.0);
         let mut action = None;
         let count = self.rows.len();
-        egui::Grid::new("rules")
-            .num_columns(6)
-            .striped(true)
-            .spacing([8.0, 4.0])
-            .show(ui, |ui| {
-                ui.label("No.");
-                ui.label("有効");
-                ui.label("正規表現");
-                ui.label("置換前");
-                ui.label("置換後");
-                ui.label("");
-                ui.end_row();
-
-                for (i, row) in self.rows.iter_mut().enumerate() {
-                    ui.label(format!("{}", i + 1));
-                    ui.checkbox(&mut row.enabled, "");
-                    ui.checkbox(&mut row.regex, "");
-                    text_field(ui, &mut row.from, field_width);
-                    text_field(ui, &mut row.to, field_width);
-                    row_buttons(ui, i, count, &mut action);
+        table(ui, "rules_table", |ui| {
+            egui::Grid::new("rules")
+                .num_columns(6)
+                .striped(true)
+                .spacing([8.0, 4.0])
+                .show(ui, |ui| {
+                    ui.label("No.");
+                    ui.label("有効");
+                    ui.label("正規表現");
+                    ui.label("置換前");
+                    ui.label("置換後");
+                    ui.label("");
                     ui.end_row();
-                }
-            });
+
+                    for (i, row) in self.rows.iter_mut().enumerate() {
+                        ui.label(format!("{}", i + 1));
+                        ui.checkbox(&mut row.enabled, "");
+                        ui.checkbox(&mut row.regex, "");
+                        text_field(ui, &mut row.from, TABLE_FIELD_WIDTH);
+                        text_field(ui, &mut row.to, TABLE_FIELD_WIDTH);
+                        row_buttons(ui, i, count, &mut action);
+                        ui.end_row();
+                    }
+                });
+        });
         if let Some(action) = action {
             action.apply(&mut self.rows);
         }
@@ -797,7 +821,7 @@ impl SettingsApp {
                     self.revert();
                 }
                 if dirty {
-                    ui.label("未保存の変更があります");
+                    ui.label("保存していない変更があります");
                 }
                 if let Some((msg, is_error)) = &self.status {
                     if *is_error {
@@ -814,7 +838,7 @@ impl SettingsApp {
         if self.tab != Tab::Log {
             egui::Panel::bottom("preview")
                 .resizable(true)
-                .default_size(200.0)
+                .default_size(170.0)
                 .show(ui, |ui| {
                     egui::ScrollArea::vertical().show(ui, |ui| {
                         self.preview_section(ui, &result);
@@ -839,7 +863,9 @@ impl SettingsApp {
                 self.log_tab(ui);
                 return;
             }
-            egui::ScrollArea::both().show(ui, |ui| match self.tab {
+            // Vertical only, so that text wraps at the window width; the
+            // tables scroll sideways on their own.
+            egui::ScrollArea::vertical().show(ui, |ui| match self.tab {
                 Tab::Rules => self.rules_tab(ui),
                 Tab::Halfwidth => self.halfwidth_tab(ui),
                 Tab::DuplicateLines => self.duplicate_lines_tab(ui),
@@ -862,14 +888,19 @@ mod tests {
     // Widths of the text fields drawn by `text_field` in this thread.
     thread_local! {
         pub static FIELD_WIDTHS: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
+        // Whether each table drawn by `table` fit without scrolling sideways.
+        pub static TABLE_FITS: std::cell::RefCell<Vec<bool>> = const { std::cell::RefCell::new(Vec::new()) };
     }
 
     /// Render a few frames without a window, at the default window size.
     /// Catches panics in the layout code. Returns the widths of the text
     /// fields in the last frame.
     fn render(app: &mut SettingsApp) -> Vec<f32> {
+        render_at(app, WINDOW_SIZE.into())
+    }
+
+    fn render_at(app: &mut SettingsApp, size: egui::Vec2) -> Vec<f32> {
         let ctx = egui::Context::default();
-        let size = egui::vec2(1180.0, 840.0);
         for _ in 0..3 {
             FIELD_WIDTHS.with(|w| w.borrow_mut().clear());
             let input = egui::RawInput {
@@ -907,13 +938,48 @@ mod tests {
     }
 
     #[test]
-    fn line_cleanup_tab_is_listed_after_duplicate_lines() {
-        let i = Tab::ALL
-            .iter()
-            .position(|&t| t == Tab::LineCleanup)
-            .unwrap();
-        assert_eq!(Tab::ALL[i - 1], Tab::DuplicateLines);
+    fn tabs_follow_processing_order() {
+        assert_eq!(
+            Tab::ALL,
+            [
+                Tab::DuplicateLines,
+                Tab::Rules,
+                Tab::Halfwidth,
+                Tab::LineCleanup,
+                Tab::General,
+                Tab::Log,
+            ]
+        );
         assert_eq!(Tab::LineCleanup.label(), "行の整理");
+    }
+
+    #[test]
+    fn tables_fit_the_default_window() {
+        for tab in [Tab::Rules, Tab::DuplicateLines] {
+            let mut app = app();
+            app.open_tab(tab);
+            TABLE_FITS.with(|t| t.borrow_mut().clear());
+            render(&mut app);
+            let fits = TABLE_FITS.with(|t| t.borrow().clone());
+            assert!(!fits.is_empty() && fits.iter().all(|&f| f), "{tab:?}");
+        }
+    }
+
+    #[test]
+    fn opens_on_the_first_tab() {
+        assert!(app().tab == Tab::ALL[0]);
+    }
+
+    #[test]
+    fn field_widths_do_not_depend_on_window_width() {
+        for tab in [Tab::Rules, Tab::DuplicateLines] {
+            let mut app = app();
+            app.open_tab(tab);
+            let wide = render_at(&mut app, WINDOW_SIZE.into());
+            let narrow = render_at(&mut app, MIN_WINDOW_SIZE.into());
+            assert!(!wide.is_empty());
+            assert_eq!(wide, narrow, "{tab:?}");
+        }
     }
 
     #[test]
@@ -940,7 +1006,7 @@ mod tests {
         egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
-                egui::vec2(1180.0, 840.0),
+                WINDOW_SIZE.into(),
             )),
             events,
             ..Default::default()
