@@ -368,22 +368,28 @@ impl SettingsApp {
     fn process_capture(&mut self, events: &mut Vec<egui::Event>) {
         let mut presses = Vec::new();
         for event in events.iter() {
-            if let egui::Event::Key {
-                key,
-                physical_key,
-                pressed,
-                modifiers,
-                ..
-            } = event
-            {
-                if *pressed {
-                    // egui recomputes `repeat` after this hook, so decide it here.
-                    if self.held_keys.insert(*key) {
-                        presses.push((*key, *physical_key, *modifiers));
+            match event {
+                egui::Event::Key {
+                    key,
+                    physical_key,
+                    pressed,
+                    modifiers,
+                    ..
+                } => {
+                    // The physical key is stable while Shift changes the logical one.
+                    let id = physical_key.unwrap_or(*key);
+                    if *pressed {
+                        // egui recomputes `repeat` after this hook, so decide it here.
+                        if self.held_keys.insert(id) {
+                            presses.push((*key, *physical_key, *modifiers));
+                        }
+                    } else {
+                        self.held_keys.remove(&id);
                     }
-                } else {
-                    self.held_keys.remove(key);
                 }
+                // Releases are not delivered while unfocused (egui clears its keys too).
+                egui::Event::WindowFocused(false) => self.held_keys.clear(),
+                _ => {}
             }
         }
         if !self.capturing {
@@ -987,6 +993,26 @@ mod tests {
         assert!(app.capturing);
         assert_eq!(app.draft.hotkey, Config::default().hotkey);
         // After the release, a new press is captured.
+        frame_in(
+            &ctx,
+            &mut app,
+            vec![key(egui::Key::J, egui::Modifiers::CTRL)],
+        );
+        assert_eq!(app.draft.hotkey, "Ctrl+J");
+    }
+
+    #[test]
+    fn focus_loss_forgets_held_keys() {
+        let mut app = app();
+        app.open_tab(Tab::General);
+        let ctx = egui::Context::default();
+        frame_in(
+            &ctx,
+            &mut app,
+            vec![key(egui::Key::J, egui::Modifiers::CTRL)],
+        );
+        frame_in(&ctx, &mut app, vec![egui::Event::WindowFocused(false)]);
+        app.capturing = true;
         frame_in(
             &ctx,
             &mut app,
