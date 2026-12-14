@@ -204,20 +204,22 @@ fn char_label(c: char) -> String {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Tab {
     Rules,
     Halfwidth,
     DuplicateLines,
+    LineCleanup,
     General,
     Log,
 }
 
 impl Tab {
-    const ALL: [Tab; 5] = [
+    const ALL: [Tab; 6] = [
         Tab::Rules,
         Tab::Halfwidth,
         Tab::DuplicateLines,
+        Tab::LineCleanup,
         Tab::General,
         Tab::Log,
     ];
@@ -227,6 +229,7 @@ impl Tab {
             Tab::Rules => "置換ルール",
             Tab::Halfwidth => "半角変換",
             Tab::DuplicateLines => "重複行の削除",
+            Tab::LineCleanup => "行の整理",
             Tab::General => "ホットキー・動作",
             Tab::Log => "ログ",
         }
@@ -587,6 +590,30 @@ impl SettingsApp {
         });
     }
 
+    fn line_cleanup_tab(&mut self, ui: &mut egui::Ui) {
+        let f = &mut self.draft.format;
+        ui.label("半角変換の後に、上から順に行います。");
+        ui.separator();
+
+        ui.checkbox(
+            &mut f.swap_heading,
+            "先頭の比較日の行を、見出し (胸部CT など) の下に移す",
+        );
+        ui.horizontal(|ui| {
+            ui.add_space(24.0);
+            ui.label("比較日の行と見なす文言 (1行目に含むとき):");
+            ui.add_enabled_ui(f.swap_heading, |ui| {
+                text_field(ui, &mut f.swap_heading_text, 200.0);
+            });
+        });
+        ui.checkbox(&mut f.trim_line_start, "行頭のスペースを削除する");
+        ui.checkbox(&mut f.trim_line_end, "行末のスペースを削除する");
+        ui.checkbox(
+            &mut f.collapse_blank_lines,
+            "2行以上続く空行を1行にまとめる",
+        );
+    }
+
     fn duplicate_lines_tab(&mut self, ui: &mut egui::Ui) {
         ui.label("先頭から指定した行数の中に、条件に合う行が2つ以上あれば、最初の1行だけを残して残りを削除します。");
         ui.label("置換ルールより先に、上の設定から順に適用します。行頭・行末の空白は無視します。");
@@ -813,6 +840,7 @@ impl SettingsApp {
                 Tab::Rules => self.rules_tab(ui),
                 Tab::Halfwidth => self.halfwidth_tab(ui),
                 Tab::DuplicateLines => self.duplicate_lines_tab(ui),
+                Tab::LineCleanup => self.line_cleanup_tab(ui),
                 Tab::General => self.general_tab(ui),
                 Tab::Log => {}
             });
@@ -873,6 +901,16 @@ mod tests {
 
     fn app() -> SettingsApp {
         SettingsApp::new(PathBuf::from("/nonexistent/config.toml"), Config::default())
+    }
+
+    #[test]
+    fn line_cleanup_tab_is_listed_after_duplicate_lines() {
+        let i = Tab::ALL
+            .iter()
+            .position(|&t| t == Tab::LineCleanup)
+            .unwrap();
+        assert_eq!(Tab::ALL[i - 1], Tab::DuplicateLines);
+        assert_eq!(Tab::LineCleanup.label(), "行の整理");
     }
 
     #[test]

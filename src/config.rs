@@ -374,4 +374,12 @@ exclusions = ["　", "！", "？"]
         assert!(!parsed.migrated);
         assert_eq!(parsed.config, config);
     }
+
+    #[test]
+    fn line_cleanup_defaults_when_missing() {
+        let parsed = parse("[format]\nhalfwidth = true\n").unwrap();
+        let f = parsed.config.format;
+        assert!(f.swap_heading && f.trim_line_start && f.trim_line_end && f.collapse_blank_lines);
+        assert_eq!(f.swap_heading_text, "と比較しました");
+    }
 }
