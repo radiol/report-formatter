@@ -8,6 +8,11 @@
 //!    output of the rules above it, but never re-scans its own output.
 //! 4. Convert full-width ASCII to half-width. Rules therefore have to be
 //!    written against the original (possibly full-width) text.
+//! 5. Swap the heading: if the first line contains the configured text, move
+//!    the first following non-blank line to the top.
+//! 6. Trim spaces (U+0020 and U+3000) at the start of each line.
+//! 7. Trim spaces (U+0020 and U+3000) at the end of each line.
+//! 8. Collapse runs of blank lines into a single blank line.
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -173,6 +178,17 @@ pub struct FormatSettings {
     pub halfwidth_exclusions: String,
     /// Replacement rules, applied from top to bottom.
     pub rules: Vec<Rule>,
+    /// Move the first heading line above the first line when the first line
+    /// contains `swap_heading_text`.
+    pub swap_heading: bool,
+    /// Text that the first line must contain for the swap to happen.
+    pub swap_heading_text: String,
+    /// Remove spaces (U+0020 and U+3000) at the start of each line.
+    pub trim_line_start: bool,
+    /// Remove spaces (U+0020 and U+3000) at the end of each line.
+    pub trim_line_end: bool,
+    /// Turn two or more consecutive empty lines into one empty line.
+    pub collapse_blank_lines: bool,
 }
 
 impl Default for FormatSettings {
@@ -190,6 +206,11 @@ impl Default for FormatSettings {
                 Rule::literal("CRLF", "\n"),
                 Rule::literal("頚", "頸"),
             ],
+            swap_heading: true,
+            swap_heading_text: "と比較しました".to_string(),
+            trim_line_start: true,
+            trim_line_end: true,
+            collapse_blank_lines: true,
         }
     }
 }
@@ -237,6 +258,11 @@ pub struct Formatter {
     halfwidth: bool,
     exclusions: Vec<char>,
     duplicate_lines: Vec<DuplicateLineRule>,
+    swap_heading: bool,
+    swap_heading_text: String,
+    trim_line_start: bool,
+    trim_line_end: bool,
+    collapse_blank_lines: bool,
 }
 
 impl Formatter {
@@ -270,6 +296,11 @@ impl Formatter {
             halfwidth: settings.halfwidth,
             exclusions: settings.halfwidth_exclusions.chars().collect(),
             duplicate_lines: settings.duplicate_lines.clone(),
+            swap_heading: settings.swap_heading,
+            swap_heading_text: settings.swap_heading_text.clone(),
+            trim_line_start: settings.trim_line_start,
+            trim_line_end: settings.trim_line_end,
+            collapse_blank_lines: settings.collapse_blank_lines,
         })
     }
 
@@ -292,12 +323,87 @@ impl Formatter {
             current = to_halfwidth(&current, &self.exclusions);
         }
 
+        if self.swap_heading {
+            current = swap_heading(&current, &self.swap_heading_text);
+        }
+        if self.trim_line_start || self.trim_line_end {
+            current = trim_lines(&current, self.trim_line_start, self.trim_line_end);
+        }
+        if self.collapse_blank_lines {
+            current = collapse_blank_lines(&current);
+        }
+
         if crlf {
             current.replace('\n', "\r\n")
         } else {
             current
         }
     }
+}
+
+fn is_space(c: char) -> bool {
+    c == ' ' || c == '\u{3000}'
+}
+
+/// If the first line contains `needle`, move the first following non-blank
+/// line (the heading) to the top. The blank lines between them are dropped.
+/// Otherwise the text is returned unchanged.
+fn swap_heading(text: &str, needle: &str) -> String {
+    if needle.is_empty() {
+        return text.to_string();
+    }
+    let lines: Vec<&str> = text.split('\n').collect();
+    if !lines[0].contains(needle) {
+        return text.to_string();
+    }
+    let Some(pos) = lines
+        .iter()
+        .skip(1)
+        .position(|l| !l.chars().all(is_space))
+        .map(|p| p + 1)
+    else {
+        return text.to_string();
+    };
+    let mut out = Vec::with_capacity(lines.len());
+    out.push(lines[pos]);
+    out.push(lines[0]);
+    out.extend_from_slice(&lines[pos + 1..]);
+    out.join("\n")
+}
+
+/// Remove spaces (U+0020 and U+3000) at the start and/or end of each line.
+fn trim_lines(text: &str, start: bool, end: bool) -> String {
+    text.split('\n')
+        .map(|line| {
+            let line = if start {
+                line.trim_start_matches(is_space)
+            } else {
+                line
+            };
+            if end {
+                line.trim_end_matches(is_space)
+            } else {
+                line
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Turn runs of two or more empty lines into one. The final newline is kept.
+fn collapse_blank_lines(text: &str) -> String {
+    let (body, trailing) = match text.strip_suffix('\n') {
+        Some(body) => (body, "\n"),
+        None => (text, ""),
+    };
+    let mut out: Vec<&str> = Vec::new();
+    for line in body.split('\n') {
+        if line.is_empty() && out.last() == Some(&"") {
+            continue;
+        }
+        out.push(line);
+    }
+    format!("{}{}", out.join("\n"), trailing)
 }
 
 /// Convert full-width ASCII (U+FF01..U+FF5E) and U+3000 to half-width,
@@ -332,6 +438,11 @@ mod tests {
             halfwidth: true,
             halfwidth_exclusions: exclusions.to_string(),
             rules,
+            swap_heading: false,
+            swap_heading_text: "と比較しました".to_string(),
+            trim_line_start: false,
+            trim_line_end: false,
+            collapse_blank_lines: false,
         }
     }
 
@@ -534,5 +645,133 @@ mod tests {
     #[test]
     fn duplicate_rule_keeps_trailing_newline() {
         assert_eq!(previous_rule().apply("前回1\n前回2\n3\n"), "前回1\n3\n");
+    }
+
+    #[test]
+    fn swap_moves_heading_above_comparison_line() {
+        assert_eq!(
+            swap_heading(
+                "2026/12/12 CTと比較しました。\n\n胸部CT\n所見\n",
+                "と比較しました"
+            ),
+            "胸部CT\n2026/12/12 CTと比較しました。\n所見\n"
+        );
+    }
+
+    #[test]
+    fn swap_skips_space_only_lines() {
+        assert_eq!(
+            swap_heading(
+                "2026/12/12 CTと比較しました。\n \n\u{3000}\n胸部CT",
+                "と比較しました"
+            ),
+            "胸部CT\n2026/12/12 CTと比較しました。"
+        );
+    }
+
+    #[test]
+    fn swap_without_heading_is_noop() {
+        for s in [
+            "2026/12/12 CTと比較しました。",
+            "2026/12/12 CTと比較しました。\n\n \n",
+        ] {
+            assert_eq!(swap_heading(s, "と比較しました"), s);
+        }
+    }
+
+    #[test]
+    fn swap_needs_text_in_first_line() {
+        let s = "胸部CT\n\n2026/12/12 CTと比較しました。";
+        assert_eq!(swap_heading(s, "と比較しました"), s);
+    }
+
+    #[test]
+    fn swap_with_empty_text_is_noop() {
+        let s = "a\n\nb";
+        assert_eq!(swap_heading(s, ""), s);
+    }
+
+    #[test]
+    fn trims_spaces_at_line_start_and_end() {
+        let s = " \u{3000}a b \u{3000}\n\tc \n";
+        assert_eq!(trim_lines(s, true, false), "a b \u{3000}\n\tc \n");
+        assert_eq!(trim_lines(s, false, true), " \u{3000}a b\n\tc\n");
+        assert_eq!(trim_lines(s, true, true), "a b\n\tc\n");
+    }
+
+    #[test]
+    fn collapses_two_or_more_blank_lines() {
+        assert_eq!(
+            collapse_blank_lines("a\n\nb\n\n\nc\n\n\n\nd"),
+            "a\n\nb\n\nc\n\nd"
+        );
+    }
+
+    #[test]
+    fn final_newline_is_kept() {
+        assert_eq!(collapse_blank_lines("a\n\n\n"), "a\n\n");
+        assert_eq!(trim_lines("a \n", false, true), "a\n");
+    }
+
+    #[test]
+    fn cleanup_runs_after_rules_and_in_order() {
+        // Dedupe removes the previous report's comparison line (line 3), the rule turns
+        // the full-width comma into ", ", then swap, trims and collapse apply.
+        let s = FormatSettings {
+            halfwidth: false,
+            ..FormatSettings::default()
+        };
+        let input = "2026/12/12 CTと比較しました。\n\n2026/12/10 CTと比較しました。\n胸部CT \n\n\n 所見\u{ff0c}あり\n";
+        assert_eq!(
+            Formatter::new(&s).unwrap().format(input),
+            "胸部CT\n2026/12/12 CTと比較しました。\n\n所見, あり\n"
+        );
+    }
+
+    #[test]
+    fn cleanup_runs_after_halfwidth_conversion() {
+        let mut s = FormatSettings {
+            halfwidth_exclusions: String::new(),
+            swap_heading_text: "CTと比較".to_string(),
+            ..FormatSettings::default()
+        };
+        s.duplicate_lines.clear();
+        s.rules.clear();
+        // Full-width "CT" in line 1 only matches the swap text after half-width
+        // conversion. U+3000-only lines become " " and are empty only after trim.
+        let input = "\u{ff23}\u{ff34}と比較した\n\u{3000}\n胸部\u{ff23}\u{ff34}\n\u{3000}\n\u{3000}\n所見\u{3000}あり\n";
+        // halfwidth: "CTと比較した", " ", "胸部CT", " ", " ", "所見 あり", ""
+        // swap:      "胸部CT", "CTと比較した", " ", " ", "所見 あり", ""
+        // trim:      the two " " lines become ""; collapse leaves one blank line
+        assert_eq!(
+            Formatter::new(&s).unwrap().format(input),
+            "胸部CT\nCTと比較した\n\n所見 あり\n"
+        );
+    }
+
+    #[test]
+    fn options_off_leave_text_alone() {
+        let mut s = FormatSettings::default();
+        s.duplicate_lines.clear();
+        s.rules.clear();
+        s.halfwidth = false;
+        s.swap_heading = false;
+        s.trim_line_start = false;
+        s.trim_line_end = false;
+        s.collapse_blank_lines = false;
+        let input = "x と比較しました\n\n\n head \n";
+        assert_eq!(Formatter::new(&s).unwrap().format(input), input);
+    }
+
+    #[test]
+    fn crlf_is_kept_with_cleanup() {
+        let mut s = FormatSettings::default();
+        s.rules.clear();
+        assert_eq!(
+            Formatter::new(&s)
+                .unwrap()
+                .format("aと比較しました \r\n\r\n\r\n 胸部CT\r\n"),
+            "胸部CT\r\naと比較しました\r\n"
+        );
     }
 }
