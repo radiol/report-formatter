@@ -328,6 +328,7 @@ impl SettingsApp {
         ui.label("常駐アプリを起動するたびに新しく書き直されます。レポートの本文は記録しません。");
         ui.separator();
         egui::ScrollArea::both()
+            .id_salt("log_scroll")
             .stick_to_bottom(true)
             .auto_shrink(false)
             .show(ui, |ui| {
@@ -468,19 +469,22 @@ impl SettingsApp {
                 Err(_) => ui.colored_label(ui.visuals().error_fg_color, "認識できません"),
             };
             if self.capturing {
-                ui.label("キーを押してください... (Esc で取り消し)");
                 if ui.button("取り消し").clicked() {
                     self.capturing = false;
                     self.capture_hint = None;
-                }
-                if let Some(hint) = self.capture_hint {
-                    ui.colored_label(ui.visuals().error_fg_color, hint);
                 }
             } else if ui.button("キーを押して設定").clicked() {
                 self.capturing = true;
                 self.capture_hint = None;
             }
         });
+        // On its own line, so that it is not cut off in a narrow window.
+        if self.capturing {
+            ui.label("キーを押してください... (Esc で取り消し)");
+            if let Some(hint) = self.capture_hint {
+                ui.colored_label(ui.visuals().error_fg_color, hint);
+            }
+        }
         ui.label("例: Ctrl+Shift+F、Ctrl+Alt+F、F9。押すと Ctrl+A → コピー → 整形 → 貼り付け を行います。");
         ui.label("いま登録されているホットキーを押すと、整形が動きます。");
         ui.separator();
@@ -865,14 +869,16 @@ impl SettingsApp {
             }
             // Vertical only, so that text wraps at the window width; the
             // tables scroll sideways on their own.
-            egui::ScrollArea::vertical().show(ui, |ui| match self.tab {
-                Tab::Rules => self.rules_tab(ui),
-                Tab::Halfwidth => self.halfwidth_tab(ui),
-                Tab::DuplicateLines => self.duplicate_lines_tab(ui),
-                Tab::LineCleanup => self.line_cleanup_tab(ui),
-                Tab::General => self.general_tab(ui),
-                Tab::Log => {}
-            });
+            egui::ScrollArea::vertical()
+                .id_salt(("tab_scroll", self.tab.label()))
+                .show(ui, |ui| match self.tab {
+                    Tab::Rules => self.rules_tab(ui),
+                    Tab::Halfwidth => self.halfwidth_tab(ui),
+                    Tab::DuplicateLines => self.duplicate_lines_tab(ui),
+                    Tab::LineCleanup => self.line_cleanup_tab(ui),
+                    Tab::General => self.general_tab(ui),
+                    Tab::Log => {}
+                });
         });
 
         if self.confirm_close {
@@ -901,8 +907,11 @@ mod tests {
 
     fn render_at(app: &mut SettingsApp, size: egui::Vec2) -> Vec<f32> {
         let ctx = egui::Context::default();
+        // Measure with the same Japanese font as the app, when available.
+        install_japanese_font(&ctx);
         for _ in 0..3 {
             FIELD_WIDTHS.with(|w| w.borrow_mut().clear());
+            TABLE_FITS.with(|t| t.borrow_mut().clear());
             let input = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
                 ..Default::default()
@@ -958,7 +967,6 @@ mod tests {
         for tab in [Tab::Rules, Tab::DuplicateLines] {
             let mut app = app();
             app.open_tab(tab);
-            TABLE_FITS.with(|t| t.borrow_mut().clear());
             render(&mut app);
             let fits = TABLE_FITS.with(|t| t.borrow().clone());
             assert!(!fits.is_empty() && fits.iter().all(|&f| f), "{tab:?}");
