@@ -11,7 +11,7 @@ Usage: report-formatter [COMMAND]
 
 Commands:
   (none)     Run in the task tray (Windows). The hotkey formats the focused text field.
-  settings   Open the settings window.
+  settings   Open the settings window (--log: open the log tab).
   format     Format stdin with the current settings and write to stdout.
   --version  Show the version.
 ";
@@ -22,7 +22,8 @@ fn main() -> ExitCode {
         None => run_tray(),
         Some("settings") => {
             init_stderr_logger();
-            config::config_path().and_then(gui::run)
+            let show_log = args.get(1).is_some_and(|a| a == "--log");
+            config::config_path().and_then(|path| gui::run(path, show_log))
         }
         Some("format") => {
             init_stderr_logger();
@@ -71,6 +72,15 @@ fn run_tray() -> Result<()> {
     let file = std::fs::File::create(&path)?;
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"))
         .target(env_logger::Target::Pipe(Box::new(file)))
+        .format(|buf, record| {
+            use std::io::Write;
+            let line = report_formatter::log_format::log_line(
+                &report_formatter::win::local_timestamp(),
+                record.level().as_str(),
+                &record.args().to_string(),
+            );
+            buf.write_all(line.as_bytes())
+        })
         .init();
     tray::run()
 }

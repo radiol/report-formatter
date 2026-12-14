@@ -61,7 +61,7 @@ pub fn run() -> Result<()> {
     let mut hotkey = register_hotkey(&hotkeys, &config.hotkey);
 
     let item_settings = MenuItem::new("設定...", true, None);
-    let item_log = MenuItem::new("ログを開く", true, None);
+    let item_log = MenuItem::new("ログを見る", true, None);
     let item_quit = MenuItem::new("終了", true, None);
     let menu = Menu::new();
     menu.append_items(&[
@@ -117,16 +117,16 @@ pub fn run() -> Result<()> {
 
         for event in TrayIconEvent::receiver().try_iter() {
             if let TrayIconEvent::DoubleClick { .. } = event {
-                open_settings(&mut settings_child);
+                open_settings(&mut settings_child, false);
             }
         }
 
         let mut quit = false;
         for event in MenuEvent::receiver().try_iter() {
             if event.id == item_settings.id() {
-                open_settings(&mut settings_child);
+                open_settings(&mut settings_child, false);
             } else if event.id == item_log.id() {
-                open_log();
+                open_settings(&mut settings_child, true);
             } else if event.id == item_quit.id() {
                 quit = true;
             }
@@ -315,22 +315,24 @@ fn tooltip(config: &Config, hotkey_ok: bool, last: Option<&str>) -> String {
     text.chars().take(127).collect()
 }
 
-fn open_settings(child: &mut Option<Child>) {
+/// Open the settings window, optionally on the log tab.
+fn open_settings(child: &mut Option<Child>, show_log: bool) {
     if let Some(c) = child {
         if matches!(c.try_wait(), Ok(None)) {
-            return; // Already open.
+            if show_log {
+                win::info_box("設定画面が開いています。画面上部の「ログ」タブを選んでください。");
+            }
+            return;
         }
     }
-    let result = std::env::current_exe().and_then(|exe| Command::new(exe).arg("settings").spawn());
+    let mut args = vec!["settings"];
+    if show_log {
+        args.push("--log");
+    }
+    let result = std::env::current_exe().and_then(|exe| Command::new(exe).args(&args).spawn());
     match result {
         Ok(c) => *child = Some(c),
         Err(e) => win::error_box(&format!("設定画面を開けません: {e}")),
-    }
-}
-
-fn open_log() {
-    if let Ok(path) = config::log_path() {
-        let _ = Command::new("notepad.exe").arg(path).spawn();
     }
 }
 

@@ -2,8 +2,10 @@
 
 use std::thread;
 use std::time::{Duration, Instant};
+use windows_sys::Win32::Foundation::SYSTEMTIME;
 use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, HANDLE};
 use windows_sys::Win32::System::Diagnostics::Debug::MessageBeep;
+use windows_sys::Win32::System::SystemInformation::GetLocalTime;
 use windows_sys::Win32::System::Threading::CreateMutexW;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
@@ -39,6 +41,20 @@ fn message_box(text: &str, icon: u32) {
             MB_OK | icon | MB_SETFOREGROUND,
         );
     }
+}
+
+/// Local time as `YYYY-MM-DD hh:mm:ss`.
+pub fn local_timestamp() -> String {
+    // SAFETY: t is a valid out pointer.
+    let t = unsafe {
+        let mut t: SYSTEMTIME = std::mem::zeroed();
+        GetLocalTime(&mut t);
+        t
+    };
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+        t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond
+    )
 }
 
 pub fn beep() {

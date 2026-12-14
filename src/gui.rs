@@ -19,7 +19,7 @@ const JAPANESE_FONTS: &[&str] = &[
     "/System/Library/Fonts/ヒラギノ角ゴシック W3.ttc",
 ];
 
-pub fn run(path: PathBuf) -> Result<()> {
+pub fn run(path: PathBuf, show_log: bool) -> Result<()> {
     let config = config::load_or_init(&path)?;
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -33,7 +33,11 @@ pub fn run(path: PathBuf) -> Result<()> {
         options,
         Box::new(move |cc| {
             install_japanese_font(&cc.egui_ctx);
-            Ok(Box::new(SettingsApp::new(path, config)))
+            let mut app = SettingsApp::new(path, config);
+            if show_log {
+                app.open_tab(Tab::Log);
+            }
+            Ok(Box::new(app))
         }),
     )
     .map_err(|e| anyhow!("設定画面を開けません: {e}"))
@@ -188,14 +192,16 @@ enum Tab {
     Halfwidth,
     DuplicateLines,
     General,
+    Log,
 }
 
 impl Tab {
-    const ALL: [Tab; 4] = [
+    const ALL: [Tab; 5] = [
         Tab::Rules,
         Tab::Halfwidth,
         Tab::DuplicateLines,
         Tab::General,
+        Tab::Log,
     ];
 
     fn label(self) -> &'static str {
@@ -204,6 +210,7 @@ impl Tab {
             Tab::Halfwidth => "半角変換",
             Tab::DuplicateLines => "重複行の削除",
             Tab::General => "ホットキー・動作",
+            Tab::Log => "ログ",
         }
     }
 }
@@ -216,6 +223,8 @@ struct SettingsApp {
     preview_input: String,
     exclusion_input: String,
     tab: Tab,
+    /// Contents of the log file, loaded when the log tab is opened.
+    log_text: String,
     status: Option<(String, bool)>,
     confirm_close: bool,
     allow_close: bool,
@@ -232,10 +241,49 @@ impl SettingsApp {
             preview_input: "前回 2026/01/05 CT\n前回 2026/01/05 CT\n2026/01/05のCTと比較しました。\n2026/01/05のCTと比較しました。\n頚部ＣＴ，CRLF肝Ｓ８に１０ｍｍ大の結節あり！".to_string(),
             exclusion_input: String::new(),
             tab: Tab::Rules,
+            log_text: String::new(),
             status: None,
             confirm_close: false,
             allow_close: false,
         }
+    }
+
+    fn open_tab(&mut self, tab: Tab) {
+        self.tab = tab;
+        if tab == Tab::Log {
+            self.load_log();
+        }
+    }
+
+    fn load_log(&mut self) {
+        self.log_text = match config::log_path().and_then(|p| Ok(std::fs::read(p)?)) {
+            Ok(bytes) => String::from_utf8_lossy(&bytes).replace("\r\n", "\n"),
+            Err(_) => "ログはまだありません。".to_string(),
+        };
+    }
+
+    fn log_tab(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            if ui.button("再読み込み").clicked() {
+                self.load_log();
+            }
+            if let Ok(path) = config::log_path() {
+                ui.label(format!("{}", path.display()));
+            }
+        });
+        ui.label("常駐アプリを起動するたびに新しく書き直されます。レポートの本文は記録しません。");
+        ui.separator();
+        egui::ScrollArea::both()
+            .stick_to_bottom(true)
+            .auto_shrink(false)
+            .show(ui, |ui| {
+                // A &str buffer is read-only but still selectable for copying.
+                ui.add(
+                    egui::TextEdit::multiline(&mut self.log_text.as_str())
+                        .font(egui::TextStyle::Monospace)
+                        .desired_width(f32::INFINITY),
+                );
+            });
     }
 
     /// The config as it would be saved.
@@ -611,31 +659,40 @@ impl SettingsApp {
             ui.add_space(6.0);
         });
 
-        egui::Panel::bottom("preview")
-            .resizable(true)
-            .default_size(200.0)
-            .show(ui, |ui| {
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    self.preview_section(ui, &result);
+        if self.tab != Tab::Log {
+            egui::Panel::bottom("preview")
+                .resizable(true)
+                .default_size(200.0)
+                .show(ui, |ui| {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        self.preview_section(ui, &result);
+                    });
                 });
-            });
+        }
 
         egui::Panel::top("tabs").show(ui, |ui| {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 for tab in Tab::ALL {
-                    ui.selectable_value(&mut self.tab, tab, tab.label());
+                    if ui.selectable_label(self.tab == tab, tab.label()).clicked() {
+                        self.open_tab(tab);
+                    }
                 }
             });
             ui.add_space(4.0);
         });
 
         egui::CentralPanel::default().show(ui, |ui| {
+            if self.tab == Tab::Log {
+                self.log_tab(ui);
+                return;
+            }
             egui::ScrollArea::both().show(ui, |ui| match self.tab {
                 Tab::Rules => self.rules_tab(ui),
                 Tab::Halfwidth => self.halfwidth_tab(ui),
                 Tab::DuplicateLines => self.duplicate_lines_tab(ui),
                 Tab::General => self.general_tab(ui),
+                Tab::Log => {}
             });
         });
 
@@ -667,7 +724,7 @@ mod tests {
         let mut app = app();
         app.draft.format.halfwidth_exclusions.push('\t');
         for tab in Tab::ALL {
-            app.tab = tab;
+            app.open_tab(tab);
             render(&mut app);
         }
     }
