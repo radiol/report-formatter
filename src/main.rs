@@ -64,7 +64,7 @@ fn format_stdin() -> Result<()> {
 fn run_tray() -> Result<()> {
     use report_formatter::tray;
     // No console in release builds: log to a file next to config.toml.
-    let path = tray::log_path()?;
+    let path = config::log_path()?;
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }

@@ -24,7 +24,7 @@ pub fn run(path: PathBuf) -> Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("report-formatter 設定")
-            .with_inner_size([960.0, 780.0])
+            .with_inner_size([1180.0, 840.0])
             .with_min_inner_size([640.0, 480.0]),
         ..Default::default()
     };
@@ -318,6 +318,50 @@ impl SettingsApp {
             ui.end_row();
         });
         ui.label("貼り付けがうまくいかないときは「キー操作の間隔」を長くしてください。");
+        ui.separator();
+
+        ui.heading("設定ファイル");
+        let mode = if config::is_portable(&self.path) {
+            "ポータブル (exe と同じフォルダ)"
+        } else {
+            "ユーザーごとの設定フォルダ"
+        };
+        ui.label(format!("使用中: {} [{mode}]", self.path.display()));
+        ui.label(format!(
+            "exe と同じフォルダに {} があると、そちらを優先して読み書きします。ログも同じフォルダに出力します。",
+            config::PORTABLE_FILE_NAME
+        ));
+        if !config::is_portable(&self.path)
+            && ui
+                .button("今の設定を exe と同じフォルダにコピーしてポータブルにする")
+                .clicked()
+        {
+            self.make_portable();
+        }
+    }
+
+    fn make_portable(&mut self) {
+        let target = std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(|d| d.join(config::PORTABLE_FILE_NAME)));
+        let Some(target) = target else {
+            self.status = Some(("exe の場所がわかりません".to_string(), true));
+            return;
+        };
+        if target.exists() {
+            self.status = Some((format!("{} は既にあります", target.display()), true));
+            return;
+        }
+        match config::save(&target, &self.saved) {
+            Ok(()) => {
+                self.path = target;
+                self.status = Some((
+                    "ポータブル設定を作成しました。常駐中の report-formatter を終了して起動し直すと切り替わります。".to_string(),
+                    false,
+                ));
+            }
+            Err(e) => self.status = Some((format!("作成できませんでした: {e:#}"), true)),
+        }
     }
 
     fn halfwidth_tab(&mut self, ui: &mut egui::Ui) {
@@ -383,6 +427,7 @@ impl SettingsApp {
         ui.label("置換ルールより先に、上の設定から順に適用します。行頭・行末の空白は無視します。");
         ui.separator();
 
+        let text_width = (ui.available_width() - 500.0).max(300.0);
         let rules = &mut self.draft.format.duplicate_lines;
         let mut action = None;
         let count = rules.len();
@@ -402,7 +447,7 @@ impl SettingsApp {
                 for (i, rule) in rules.iter_mut().enumerate() {
                     ui.label(format!("{}", i + 1));
                     ui.checkbox(&mut rule.enabled, "");
-                    ui.add(egui::TextEdit::singleline(&mut rule.text).desired_width(220.0));
+                    ui.add(egui::TextEdit::singleline(&mut rule.text).desired_width(text_width));
                     egui::ComboBox::from_id_salt(("position", i))
                         .selected_text(rule.position.label())
                         .show_ui(ui, |ui| {
@@ -436,6 +481,8 @@ impl SettingsApp {
         ui.label(r"改行は \n、タブは \t、\ 自体は \\ と入力します。正規表現では置換後に $1 などが使えます。");
         ui.separator();
 
+        // The two text columns share the width left by the fixed columns.
+        let field_width = ((ui.available_width() - 330.0) / 2.0).max(240.0);
         let mut action = None;
         let count = self.rows.len();
         egui::Grid::new("rules")
@@ -455,8 +502,8 @@ impl SettingsApp {
                     ui.label(format!("{}", i + 1));
                     ui.checkbox(&mut row.enabled, "");
                     ui.checkbox(&mut row.regex, "");
-                    ui.add(egui::TextEdit::singleline(&mut row.from).desired_width(240.0));
-                    ui.add(egui::TextEdit::singleline(&mut row.to).desired_width(240.0));
+                    ui.add(egui::TextEdit::singleline(&mut row.from).desired_width(field_width));
+                    ui.add(egui::TextEdit::singleline(&mut row.to).desired_width(field_width));
                     row_buttons(ui, i, count, &mut action);
                     ui.end_row();
                 }
@@ -584,7 +631,7 @@ impl SettingsApp {
         });
 
         egui::CentralPanel::default().show(ui, |ui| {
-            egui::ScrollArea::vertical().show(ui, |ui| match self.tab {
+            egui::ScrollArea::both().show(ui, |ui| match self.tab {
                 Tab::Rules => self.rules_tab(ui),
                 Tab::Halfwidth => self.halfwidth_tab(ui),
                 Tab::DuplicateLines => self.duplicate_lines_tab(ui),

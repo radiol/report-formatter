@@ -13,6 +13,7 @@ target-*/
 
 # Runtime files of this app (when XDG_CONFIG_HOME points into the repo)
 report-formatter.log
+report-formatter.toml
 config.toml.bak
 
 # Local tool settings

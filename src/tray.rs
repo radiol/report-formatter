@@ -12,7 +12,7 @@ use anyhow::{Context, Result};
 use global_hotkey::hotkey::HotKey;
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 use notify::{RecursiveMode, Watcher};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Child, Command};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -328,12 +328,8 @@ fn open_settings(child: &mut Option<Child>) {
     }
 }
 
-pub fn log_path() -> Result<PathBuf> {
-    Ok(config::config_dir()?.join("report-formatter.log"))
-}
-
 fn open_log() {
-    if let Ok(path) = log_path() {
+    if let Ok(path) = config::log_path() {
         let _ = Command::new("notepad.exe").arg(path).spawn();
     }
 }

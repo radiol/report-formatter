@@ -71,7 +71,19 @@ cargo build --release
 
 ## 設定ファイル
 
-設定は `%APPDATA%\report-formatter\config.toml` に保存されます(`XDG_CONFIG_HOME` が設定されている場合は `$XDG_CONFIG_HOME/report-formatter/config.toml`)。設定画面で編集できますが、テキストエディタで直接編集しても自動で反映されます。
+設定ファイルは、次の順に探して最初に見つかったものを読み書きします。
+
+1. **exe と同じフォルダの `report-formatter.toml`**(ポータブル)
+2. `%APPDATA%\report-formatter\config.toml`(`XDG_CONFIG_HOME` が設定されている場合は `$XDG_CONFIG_HOME/report-formatter/config.toml`)
+
+ポータブルにする方法は2つあります。どちらの場合も、常駐中の report-formatter を起動し直すと切り替わります。
+
+- exe と同じフォルダに `report-formatter.toml` という空のファイルを置く(既定の設定で始まります)
+- 設定画面の「ホットキー・動作」タブにある「今の設定を exe と同じフォルダにコピーしてポータブルにする」を押す
+
+exe と同じフォルダにある `config.toml` は読みません。exe をダウンロードフォルダなどに置いたとき、無関係なファイルを読み込まないようにするためです。使用中の設定ファイルの場所は、設定画面の下部に表示されます。
+
+設定画面で編集できますが、テキストエディタで直接編集しても自動で反映されます。
 
 ```toml
 hotkey = "Ctrl+Shift+F"
@@ -106,7 +118,7 @@ enabled = true
 
 v0.2 以前の設定ファイル(`[replacements]` と `[exclusions]` を使う形式)は、初回起動時に自動で新しい形式へ変換されます。置換ルールはファイルに書かれていた順に並びます。重複行の削除は、旧設定の `remove_duplicate_previous_lines` に合わせて有効/無効が決まります。元のファイルは `config.toml.bak` として残ります。
 
-ログは同じフォルダの `report-formatter.log` に出力されます。ログには処理の結果だけを記録し、レポートの本文は記録しません。
+ログは設定ファイルと同じフォルダの `report-formatter.log` に出力されます。ログには処理の結果だけを記録し、レポートの本文は記録しません。
 
 ## コマンドライン
 

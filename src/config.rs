@@ -1,6 +1,10 @@
 //! Configuration file handling.
 //!
-//! The file lives at `<config dir>/report-formatter/config.toml`.
+//! The file is looked up in this order:
+//! 1. `report-formatter.toml` next to the executable (portable mode).
+//! 2. `<config dir>/report-formatter/config.toml`, where the config dir is
+//!    `$XDG_CONFIG_HOME` if set, otherwise the OS default (%APPDATA% etc.).
+//!
 //! Configs written by v0.2 or earlier (with `[replacements]` / `[exclusions]`)
 //! are migrated automatically; the old file is kept as `config.toml.bak`.
 //! On first start, the config of the predecessor tool (clipboard-formatter)
@@ -18,6 +22,11 @@ pub const APP_NAME: &str = "report-formatter";
 /// Name of the predecessor tool. Its config is imported on first start.
 const OLD_APP_NAME: &str = "clipboard-formatter";
 const CONFIG_FILE_NAME: &str = "config.toml";
+/// Config file name used next to the executable (portable mode).
+/// A distinct name avoids picking up an unrelated config.toml, e.g. when
+/// the executable sits in the Downloads folder.
+pub const PORTABLE_FILE_NAME: &str = "report-formatter.toml";
+const LOG_FILE_NAME: &str = "report-formatter.log";
 
 const HEADER: &str = "\
 # report-formatter settings
@@ -58,16 +67,34 @@ pub struct Parsed {
     pub migrated: bool,
 }
 
-pub fn config_dir() -> Result<PathBuf> {
-    let base = match env::var_os("XDG_CONFIG_HOME") {
-        Some(dir) => PathBuf::from(dir),
-        None => dirs::config_dir().context("設定ディレクトリが見つかりません")?,
-    };
-    Ok(base.join(APP_NAME))
+/// Path of the config file in use. See the module docs for the order.
+pub fn config_path() -> Result<PathBuf> {
+    let exe_dir = env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf));
+    let base = env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .or_else(dirs::config_dir);
+    resolve_config_path(exe_dir.as_deref(), base).context("設定ディレクトリが見つかりません")
 }
 
-pub fn config_path() -> Result<PathBuf> {
-    Ok(config_dir()?.join(CONFIG_FILE_NAME))
+fn resolve_config_path(exe_dir: Option<&Path>, base: Option<PathBuf>) -> Option<PathBuf> {
+    if let Some(portable) = exe_dir.map(|d| d.join(PORTABLE_FILE_NAME)) {
+        if portable.is_file() {
+            return Some(portable);
+        }
+    }
+    Some(base?.join(APP_NAME).join(CONFIG_FILE_NAME))
+}
+
+/// True if `path` is a config next to the executable.
+pub fn is_portable(path: &Path) -> bool {
+    path.file_name().is_some_and(|n| n == PORTABLE_FILE_NAME)
+}
+
+/// The log file sits next to the config file.
+pub fn log_path() -> Result<PathBuf> {
+    Ok(config_path()?.with_file_name(LOG_FILE_NAME))
 }
 
 /// Parse config text, accepting both the current and the legacy format.
@@ -278,6 +305,43 @@ exclusions = ["　", "！", "？"]
         // Converted in our own directory; the old file is left as it was.
         assert!(!parse(&fs::read_to_string(&path).unwrap()).unwrap().migrated);
         assert_eq!(fs::read_to_string(&old).unwrap(), LEGACY);
+    }
+
+    #[test]
+    fn portable_config_has_priority() {
+        let exe = tempdir().unwrap();
+        let base = tempdir().unwrap();
+        let standard = base.path().join(APP_NAME).join(CONFIG_FILE_NAME);
+
+        // No file next to the exe: the standard location is used.
+        let path = resolve_config_path(Some(exe.path()), Some(base.path().into()));
+        assert_eq!(path.unwrap(), standard);
+
+        // An unrelated config.toml next to the exe is ignored.
+        fs::write(exe.path().join("config.toml"), "").unwrap();
+        let path = resolve_config_path(Some(exe.path()), Some(base.path().into()));
+        assert_eq!(path.unwrap(), standard);
+
+        let portable = exe.path().join(PORTABLE_FILE_NAME);
+        fs::write(&portable, "").unwrap();
+        let path = resolve_config_path(Some(exe.path()), Some(base.path().into())).unwrap();
+        assert_eq!(path, portable);
+        assert!(is_portable(&path));
+        assert!(!is_portable(&standard));
+    }
+
+    #[test]
+    fn empty_portable_file_loads_defaults_and_is_filled_on_save() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join(PORTABLE_FILE_NAME);
+        fs::write(&path, "").unwrap();
+        let config = load_or_init(&path).unwrap();
+        assert_eq!(config, Config::default());
+        save(&path, &config).unwrap();
+        assert_eq!(
+            parse(&fs::read_to_string(&path).unwrap()).unwrap().config,
+            config
+        );
     }
 
     #[test]
